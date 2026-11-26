@@ -94,6 +94,8 @@ pub struct AtomBridgeRuntime {
     /// The kwarg that switches a Jinja template's reasoning
     /// (`TokenBridge.reasoning_toggle`), if it has one.
     pub(crate) reasoning_toggle: Option<ReasoningToggle>,
+    /// The ids a chat's logprobs leave out (`TokenBridge.special_token_ids`).
+    pub(crate) special_token_ids: Vec<u32>,
 }
 
 impl AtomBridgeRuntime {
@@ -130,6 +132,7 @@ impl AtomBridgeRuntime {
                     })
             })
             .transpose()?;
+        let special_token_ids = bridge.getattr("special_token_ids")?.extract::<Vec<u32>>()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -148,6 +151,7 @@ impl AtomBridgeRuntime {
             prompt_hash_block_size,
             metrics_content_type,
             reasoning_toggle,
+            special_token_ids,
         })
     }
 
@@ -337,6 +341,10 @@ pub(crate) struct RequestExtras {
     /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
+    /// A chat's `logprobs`: rendered against its reply's text as the OpenAI
+    /// server renders them, which `TokenBridge.submit` checks the tokenizer
+    /// can (`TokenBytes`).
+    pub chat_logprobs: bool,
     /// The prompt ids the request was sent (`prompt_token_ids`,
     /// `prompt_token_ids_b64`, or a decode leg's prefill's in
     /// `kv_transfer_params`), submitted in place of its own render, as the
@@ -643,7 +651,10 @@ impl AtomBridgeRouter {
             ),
             metrics_labels::BACKEND_REGULAR,
         )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        .reading_output_as_atom(AtomOutput::new(
+            runtime.end_token_ids.clone(),
+            &runtime.special_token_ids,
+        ));
         Ok(Self {
             runtime,
             pipeline,
@@ -885,6 +896,7 @@ impl RouterTrait for AtomBridgeRouter {
             body.reasoning_effort = None;
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
+        extras.chat_logprobs = body.logprobs;
         extras.tool_choice_required = matches!(
             body.tool_choice,
             Some(ToolChoice::Value(ToolChoiceValue::Required))
@@ -935,10 +947,14 @@ impl RouterTrait for AtomBridgeRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
+        let mut synthetic = match completion_to_generate(body) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };
+        // The OpenAI server's completion takes no `logprobs` (its request
+        // ignores the field) and answers `logprobs: null`, as the wrapper does.
+        synthetic.return_logprob = None;
+        synthetic.top_logprobs_num = None;
         let upstream = self.route_generate(headers, &synthetic, model_id).await;
         let model = self.runtime.served_model_name.clone();
         if body.stream {
@@ -1004,6 +1020,7 @@ mod tests {
 class Bridge:
     checks_tool_call_grammar = False
     end_token_ids = []
+    special_token_ids = []
     prompt_hash_block_size = 0
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
     reasoning_toggle = '[\"enable_thinking\", false, true]'

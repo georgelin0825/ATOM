@@ -9,7 +9,7 @@ use http::HeaderMap;
 use crate::{
     protocols::{chat::ChatCompletionRequest, generate::GenerateRequest},
     reasoning_parser::ParserFactory as ReasoningParserFactory,
-    routers::prepare::chat_template::ProcessedMessages,
+    routers::{prepare::chat_template::ProcessedMessages, render::atom_logprobs::TokenBytes},
     tokenizer::{traits::Tokenizer, StopSequenceDecoder},
     tool_parser::ParserFactory as ToolParserFactory,
 };
@@ -48,6 +48,10 @@ pub struct ResponseContext {
     /// `<think>`, or a model's own when its prompt is rendered outside the
     /// router (Kimi-K3's `<|open|>think<|sep|>` / `<|open|>response<|sep|>`).
     pub prompt_opener: Option<String>,
+    /// Where a chat's logprobs are written as ATOM's Python server writes
+    /// them (`render::atom_logprobs`): the ATOM standalone backend's, for a
+    /// chat that asked for them. Otherwise they are rendered per token.
+    pub token_bytes: Option<Arc<TokenBytes>>,
 }
 
 /// The opener a `<think>` template's generation prompt can end on.
