@@ -15,6 +15,12 @@ pub enum EngineError {
     DecodeIncomplete,
     ConnectionAcquireFailed(String),
     RequestBuildFailed(String),
+    /// The request does not fit the model's context (or KV pool): a 400
+    /// with OpenAI's `context_length_exceeded` code.
+    ContextLengthExceeded(String),
+    /// The backend failed the request for a reason of its own, not the
+    /// request's: a 500 with the backend's message.
+    Internal(String),
 }
 
 impl fmt::Display for EngineError {
@@ -27,6 +33,8 @@ impl fmt::Display for EngineError {
             Self::DecodeIncomplete => f.write_str("decode stream closed without Complete"),
             Self::ConnectionAcquireFailed(r) => write!(f, "connection acquire failed: {}", r),
             Self::RequestBuildFailed(r) => write!(f, "request build failed: {}", r),
+            Self::ContextLengthExceeded(m) => write!(f, "context length exceeded: {}", m),
+            Self::Internal(m) => write!(f, "internal error: {}", m),
         }
     }
 }

@@ -199,5 +199,7 @@ fn engine_error_to_response(err: EngineError) -> Response {
             error::service_unavailable("engine_connection_failed", r)
         }
         EngineError::RequestBuildFailed(r) => error::bad_request("engine_request_build_failed", r),
+        EngineError::ContextLengthExceeded(m) => error::bad_request("context_length_exceeded", m),
+        EngineError::Internal(m) => error::internal_error("engine_internal_error", m),
     }
 }
