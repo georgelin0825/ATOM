@@ -155,12 +155,13 @@ class RunBuild:
 
 def runnable(key: LayerBuild) -> bool:
     """An ordinary layer build the run kernel takes: TP8, sharded, slice_x8,
-    folding, no indexer / compressor / aux tap / embedding / token parallel /
-    timeline."""
+    folding, no indexer / compressor / embedding / token parallel / timeline
+    (the DSpark aux tap layers too: their K1 writes the tap from the table's
+    ``aux``)."""
     pre = key.pre
     return (
         pre.tp == 8 and pre.shard and pre.slice_x8 and pre.fold and not pre.feeds_index
-        and not pre.aux and not pre.embed_in and not pre.tok_par and not pre.timeline
+        and not pre.embed_in and not pre.tok_par and not pre.timeline
         and not key.compress_ratio and key.post.index_bound_max == 0
     )  # fmt: skip
 
