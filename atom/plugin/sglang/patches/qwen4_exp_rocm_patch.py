@@ -119,17 +119,46 @@ def _patch_hip_topk1_tree_kernel() -> None:
         return
     if getattr(eagle_utils, "_atom_hip_topk1_tree_triton", False):
         return
-    eagle_utils.sgl_build_tree_kernel_efficient = _hip_topk1_tree_builder(
-        eagle_utils.sgl_build_tree_kernel_efficient,
-        eagle_utils.sgl_build_tree_kernel_triton,
-        int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
+    # SGLang 0.5.23 renamed sgl_build_tree_kernel_efficient ->
+    # build_tree_kernel_efficient and dropped the Triton fallbacks this
+    # divert used on 0.5.20/0.5.22. Skip cleanly when symbols are gone.
+    tree_name = (
+        "build_tree_kernel_efficient"
+        if hasattr(eagle_utils, "build_tree_kernel_efficient")
+        else "sgl_build_tree_kernel_efficient"
     )
+    orig_tree = getattr(eagle_utils, tree_name, None)
+    triton_tree = getattr(eagle_utils, "sgl_build_tree_kernel_triton", None) or getattr(
+        eagle_utils, "build_tree_kernel_triton", None
+    )
+    if orig_tree is not None and triton_tree is not None:
+        setattr(
+            eagle_utils,
+            tree_name,
+            _hip_topk1_tree_builder(
+                orig_tree,
+                triton_tree,
+                int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
+            ),
+        )
+    else:
+        logger.warning(
+            "Qwen4Exp HIP topk=1 tree divert skipped: need %s + triton fallback "
+            "(orig=%s triton=%s) on this SGLang",
+            tree_name,
+            orig_tree is not None,
+            triton_tree is not None,
+        )
     eagle_utils._atom_hip_topk1_tree_triton = True
     if not getattr(eagle_utils, "_atom_hip_verify_tree_triton", False):
-        eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
-            eagle_utils.verify_tree_greedy_func,
-            eagle_utils.verify_tree_greedy_triton,
-        )
+        triton_verify = getattr(eagle_utils, "verify_tree_greedy_triton", None)
+        if triton_verify is not None and hasattr(
+            eagle_utils, "verify_tree_greedy_func"
+        ):
+            eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
+                eagle_utils.verify_tree_greedy_func,
+                triton_verify,
+            )
         eagle_utils._atom_hip_verify_tree_triton = True
 
 

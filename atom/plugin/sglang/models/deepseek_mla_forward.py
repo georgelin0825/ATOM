@@ -27,12 +27,19 @@ from atom.models.utils import maybe_prefix
 from atom.plugin.sglang.models.kv_cache_utils import is_fp8_kv_cache_dtype
 
 try:
-    from sglang.srt.model_executor.runner_utils import get_is_capture_mode
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
 except ImportError:
     try:
-        from sglang.srt.model_executor.runner import get_is_capture_mode
+        from sglang.srt.model_executor.runner_utils import get_is_capture_mode
     except ImportError:
-        from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
+        try:
+            from sglang.srt.model_executor.runner import get_is_capture_mode
+        except ImportError:
+            from sglang.srt.model_executor.cuda_graph_runner import (
+                get_is_capture_mode,
+            )
 from aiter.ops.triton.batched_gemm_afp4wfp4_pre_quant import (
     batched_gemm_a16wfp4,
 )
@@ -487,7 +494,9 @@ def _concat_mha_k_for_non_absorbed(
     )
 
     try:
-        from sglang.kernels.ops.attention.utils import concat_and_cast_mha_k_triton
+        from sglang.kernels.ops.attention.mla_qk_prep import (
+            concat_and_cast_mha_k_triton,
+        )
     except ImportError as exc:
         logger.warning(
             "Unable to import concat_and_cast_mha_k_triton; "

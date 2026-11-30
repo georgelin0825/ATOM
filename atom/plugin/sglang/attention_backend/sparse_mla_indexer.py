@@ -42,18 +42,25 @@ def _is_stream_capturing() -> bool:
 
 def _is_graph_warmup_or_capture() -> bool:
     try:
-        from sglang.srt.model_executor.runner_utils import get_is_capture_mode
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
 
         return bool(get_is_capture_mode())
     except ImportError:
         try:
-            from sglang.srt.model_executor.cuda_graph_runner import (
-                get_is_capture_mode,
-            )
+            from sglang.srt.model_executor.runner_utils import get_is_capture_mode
 
             return bool(get_is_capture_mode())
         except ImportError:
-            return _is_stream_capturing()
+            try:
+                from sglang.srt.model_executor.cuda_graph_runner import (
+                    get_is_capture_mode,
+                )
+
+                return bool(get_is_capture_mode())
+            except ImportError:
+                return _is_stream_capturing()
 
 
 @triton.jit
