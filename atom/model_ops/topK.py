@@ -302,9 +302,9 @@ def rocm_aiter_topk_softmax_impl(
         num_scored_shared,
         fused_shared_experts_scoring_func,
     )
-    # Narrow gfx942 candidate for the Qwen3.8 MTP verify router. The existing
-    # Triton kernel and shared-expert storage contract remain unchanged.
-    # Other dtypes, geometries and row counts retain their current dispatch.
+    # On gfx942 this small-row geometry has lower graph replay latency with
+    # the existing Triton kernel. Keep this bounded to the measured BF16
+    # shared-expert case; other inputs retain the existing dispatch.
     if (
         get_gfx_runtime() == "gfx942"
         and 0 < token <= 4
