@@ -64,7 +64,10 @@ from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
-from atom.model_engine.mixed_profile import profile_mixed_memory
+from atom.model_engine.mixed_profile import (
+    profile_mixed_memory,
+    warmup_mixed_cache,
+)
 from atom.model_engine.model_setup import (
     build_model,
     construct_drafter,
@@ -4897,6 +4900,10 @@ class ModelRunner:
                 _alloc_bytes / (1 << 30),
             )
 
+        # Prime only after graph pools have been measured. Retained eager cache
+        # belongs in the final device usage, not in the graph-pool accounting.
+        self.warmup_mixed_cache()
+
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()
         actual_usage = total_after - free_after
@@ -4919,6 +4926,10 @@ class ModelRunner:
             )
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def warmup_mixed_cache(self):
+        warmup_mixed_cache(self)
+        return True
 
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the

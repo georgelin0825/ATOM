@@ -63,6 +63,22 @@ def _profile_spec_tokens(runner):
     return 0 if drafter is None else drafter.mtp_k
 
 
+def mixed_profile_growth_shapes(token_budget, max_seqs, width, max_model_len):
+    """Grow mixed outputs near the token limit without exceeding scheduling limits."""
+    if max_seqs < 2 or token_budget <= width or max_model_len < 1:
+        return []
+    # Sixteen small increases exercise allocation history rather than only the
+    # largest live shape. Charge every decode request its full draft width.
+    stride = max(1, 16 // width)
+    max_decode = min(max_seqs - 1, (token_budget - 1) // width, 16 * stride)
+    prefill = min(
+        token_budget - max_decode * width,
+        (max_seqs - max_decode) * max_model_len,
+    )
+    counts = sorted({*range(stride, max_decode + 1, stride), max_decode})
+    return [(prefill, 0, width)] + [(prefill, n, width) for n in counts]
+
+
 def _profile_lookahead(runner):
     spec = runner.config.speculative_config
     return draft_kv_lookahead(
@@ -125,7 +141,7 @@ def _batch(runner, prefill_tokens, decode_seqs, width, *, long_context):
         total_seqs_num=len(lengths),
         total_seqs_num_prefill=len(prefill_lens),
         total_seqs_num_decode=decode_seqs,
-        num_spec_step=full_q - 1,
+        num_spec_step=full_q - 1 if decode_seqs else 0,
         scheduled_spec_decode_tokens={
             s.id: np.zeros(full_q - 1, dtype=np.int32)
             for s in seqs.values()
@@ -165,6 +181,21 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
             shapes.extend((0, decode_bs, q) for q in sorted({1, width}))
     if not shapes:
         return torch.cuda.max_memory_allocated(), 0
+    sequences = [("short_extrema", False, shapes), ("long_extrema", True, shapes)]
+    if runner.config.enable_dp_attention:
+        growth = mixed_profile_growth_shapes(
+            runner.warmup_max_tokens(),
+            runner.config.max_num_seqs,
+            width,
+            runner.config.max_model_len - _profile_lookahead(runner),
+        )
+        if growth:
+            alternating = [growth[0]]
+            for shape in growth[1:]:
+                alternating.extend((shape, (0, shape[1], width)))
+            sequences.extend(
+                (("growth", False, growth), ("alternating", False, alternating))
+            )
     # Enough private pages for all current writes plus shared zero history.
     pages = (
         math.ceil(
@@ -178,6 +209,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
     torch.cuda.empty_cache()
     baseline = torch.cuda.memory_allocated()
     max_workspace = 0
+    max_reserved_workspace = 0
     max_non_torch = 0
     with runner.attn_metadata_builder.temporary_profile_cache(pages):
         torch.cuda.synchronize()
@@ -186,8 +218,16 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         metrics = runner.gpu_forward_metrics
         runner.gpu_forward_metrics = None
         try:
-            for long_context in (False, True):
-                for prefill, n_decode, q in shapes:
+            for phase, long_context, sequence in sequences:
+                if phase in ("growth", "alternating"):
+                    # Start each allocation history from an empty free cache,
+                    # then retain cached blocks throughout that sequence.
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                logger.info(
+                    "mixed allocation profile: phase=%s steps=%d", phase, len(sequence)
+                )
+                for prefill, n_decode, q in sequence:
                     batch, needed = _batch(
                         runner, prefill, n_decode, q, long_context=long_context
                     )
@@ -211,8 +251,12 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                         max_non_torch,
                         total - free - torch.cuda.memory_reserved(),
                     )
-                    max_workspace = max(
-                        max_workspace, allocated - fixed, reserved - fixed
+                    # Budget live allocations, excluding the synthetic KV pool.
+                    # Cached blocks left by previous shapes are diagnostic data;
+                    # they are released below, not persistent model storage.
+                    max_workspace = max(max_workspace, allocated - fixed)
+                    max_reserved_workspace = max(
+                        max_reserved_workspace, reserved - fixed
                     )
                     logger.info(
                         "mixed memory profile: prefill=%d decode=%dx%d "
@@ -243,9 +287,125 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
     torch.cuda.reset_peak_memory_stats()
     logger.info(
         "mixed memory profile complete: temporary KV released; "
-        "resident_delta=%.2f GiB workspace_budget=%.2f GiB non_torch_peak=%.2f GiB",
+        "resident_delta=%.2f GiB workspace_budget=%.2f GiB non_torch_peak=%.2f GiB "
+        "reserved_workspace_peak=%.2f GiB (diagnostic only)",
         (torch.cuda.memory_allocated() - baseline) / (1 << 30),
         max_workspace / (1 << 30),
         max_non_torch / (1 << 30),
+        max_reserved_workspace / (1 << 30),
     )
     return max(baseline_peak, baseline + max_workspace), max_non_torch
+
+
+@torch.inference_mode()
+def warmup_mixed_cache(runner):
+    """Prime eager allocation shapes after serving KV and graphs are allocated.
+
+    Retain the allocator cache for requests. Synthetic writes are cleared in
+    place, so both KV capacity and graph-captured addresses remain unchanged.
+    """
+    if not runner.config.enable_mixed_prefill_decode:
+        return
+    pages = runner.pool_plan.paged_entries
+    width = _profile_spec_tokens(runner) + 1
+    growth = mixed_profile_growth_shapes(
+        runner.warmup_max_tokens(),
+        runner.config.max_num_seqs,
+        width,
+        runner.config.max_model_len - _profile_lookahead(runner),
+    )
+    if not growth:
+        return
+    # All ranks either prime or skip: a rank-local pool limit must not leave
+    # its peers entering a forward collective alone. The last growth shape
+    # needs the most private write pages; all pure decodes are smaller.
+    _, needed = _batch(runner, *growth[-1], long_context=False)
+    available = pages
+    if torch.distributed.is_initialized():
+        capacity = torch.tensor([pages], dtype=torch.int64, device=runner.device)
+        torch.distributed.all_reduce(capacity, op=torch.distributed.ReduceOp.MIN)
+        available = int(capacity.item())
+    if needed > available:
+        logger.warning(
+            "Skipping mixed cache warmup: maximum-token shape needs %d KV "
+            "pages, but the smallest serving pool has %d",
+            needed,
+            available,
+        )
+        return
+    alternating = [growth[0]]
+    for shape in growth[1:]:
+        alternating.extend((shape, (0, shape[1], width)))
+    metrics = runner.gpu_forward_metrics
+    runner.gpu_forward_metrics = None
+    # PP may already have fitted chunk overhead. Synthetic prefills must not
+    # become runtime calibration samples or consume its first-request discard.
+    chunking = runner._dynamic_chunking
+    calibrator = chunking._calibrator
+    chunking._calibrator = None
+    cuda = torch.cuda
+    cuda.synchronize()
+    cuda.reset_peak_memory_stats()
+    before = cuda.memory_stats()
+    logger.info(
+        "Post-KV cache warmup start: blocks=%d allocated=%.4f GiB "
+        "reserved=%.4f GiB free=%.4f GiB retries=%d",
+        pages,
+        cuda.memory_allocated() / (1 << 30),
+        cuda.memory_reserved() / (1 << 30),
+        cuda.mem_get_info()[0] / (1 << 30),
+        before["num_alloc_retries"],
+    )
+    try:
+        # Prime the largest token-shaped allocations before the ascending sweep.
+        # Smaller forwards can reuse those blocks instead of retaining a new
+        # pair of projection/output blocks at every increase in token count.
+        for phase, shapes in (
+            ("largest_first", [growth[-1]]),
+            ("growth", growth),
+            ("alternating", alternating),
+        ):
+            for i, (prefill, n_decode, q) in enumerate(shapes):
+                batch, _ = _batch(runner, prefill, n_decode, q, long_context=False)
+                runner.tokenID_processor.clean()
+                runner.forward(batch, profile_query_width=q if prefill == 0 else None)
+                cuda.synchronize()
+                stats = cuda.memory_stats()
+                logger.info(
+                    "Post-KV cache warmup step: phase=%s step=%d prefill=%d "
+                    "decode=%dx%d allocated=%.4f GiB reserved=%.4f GiB "
+                    "free=%.4f GiB retries=%d ooms=%d",
+                    phase,
+                    i,
+                    prefill,
+                    n_decode,
+                    q,
+                    cuda.memory_allocated() / (1 << 30),
+                    cuda.memory_reserved() / (1 << 30),
+                    cuda.mem_get_info()[0] / (1 << 30),
+                    stats["num_alloc_retries"],
+                    stats["num_ooms"],
+                )
+                del batch
+    finally:
+        cuda.synchronize()
+        runner.tokenID_processor.clean()
+        drafter = getattr(runner, "drafter", None)
+        if drafter is not None and drafter.verify_scheduler is not None:
+            drafter.verify_scheduler.ell_by_req = {}
+        runner.attn_metadata_builder.reset_cache_after_capture()
+        cuda.synchronize()
+        runner.gpu_forward_metrics = metrics
+        chunking._calibrator = calibrator
+    after = cuda.memory_stats()
+    logger.info(
+        "Post-KV cache warmup complete: blocks=%d allocated=%.4f GiB "
+        "reserved=%.4f GiB free=%.4f GiB retries_delta=%d ooms_delta=%d; "
+        "allocator cache retained",
+        runner.pool_plan.paged_entries,
+        cuda.memory_allocated() / (1 << 30),
+        cuda.memory_reserved() / (1 << 30),
+        cuda.mem_get_info()[0] / (1 << 30),
+        after["num_alloc_retries"] - before["num_alloc_retries"],
+        after["num_ooms"] - before["num_ooms"],
+    )

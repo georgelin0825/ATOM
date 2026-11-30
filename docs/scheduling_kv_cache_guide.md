@@ -948,15 +948,35 @@ KV work instead of multiplying the context limit by maximum concurrency.
 Both sweeps retain the full scheduled token and sequence shapes; the persistent
 decode logits workspace is already included in the memory baseline.
 DSpark covers both full-width verification and q=1, retaining the full draft
-width in both cases. Allocator caches are retained across the sampled shapes.
+width in both cases. With DPA, the profile also runs DP-unified pure decode,
+which enters the sharded LM head and its full-vocabulary collectives. It samples
+growing mixed shapes and mixed/decode alternation, retaining allocator caches
+within each sequence.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
 released before allocating the serving pool. The budget uses the measured
-allocation/cache high-water mark with temporary KV subtracted, along with
+peak live allocation with temporary KV subtracted, along with
 the non-PyTorch and safety allowances. The graph estimate is saved from
 ordinary warmup before the eager mixed sweep; mixed workspace is counted
 once, without increasing graph-pool estimates. The sweep returns its peak
 and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 5% mixed reserve. The sampled peak is configuration-dependent; it does not
 prove that every future allocator fragmentation pattern is bounded.
+
+
+After the serving KV pool and CUDA graphs are allocated (or after KV setup in
+eager mode), mixed startup primes the allocator again on the actual pool. The
+largest mixed token shape runs first, followed by bounded token growth and
+mixed/decode alternation. Starting with the largest shape lets smaller forwards
+reuse those free blocks instead of retaining successively larger near-sized
+blocks. The cache is kept for serving; this warmup does not call `empty_cache`
+or allocate a persistent mixed attention workspace. Synthetic request history
+and writes into KV/state are cleared without replacing the pool or its graph
+addresses. If the serving pool cannot back the maximum-token synthetic batch,
+all ranks skip this priming pass together and log the capacity constraint.
+
+Cached reservations are reported separately from the live-memory budget: they
+are reusable allocator blocks, not a fixed deduction from KV capacity. The
+largest-first ordering is a warmup policy, not a guarantee that every possible
+request history will run without cache growth or allocation retries.
