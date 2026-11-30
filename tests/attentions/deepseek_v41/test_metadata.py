@@ -605,6 +605,68 @@ def test_prefill_attention_graph_fixes_only_prefill_request_capacity(
             assert step.prefill_window_staging is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Runs BF16 draft attention")
+@pytest.mark.parametrize("token_bucket", [12, 24])
+def test_prefill_slots_cover_the_padded_dspark_batch(token_bucket):
+    from atom.model_ops.deepseek_v41.draft_block import draft_step
+    from atom.model_ops.deepseek_v41.dspark import draft_attention
+
+    running_bs = 16
+    geo = V41PoolGeometry(1, (), 32, 4, 512, 32, kv_dtype="fp8", speculative_tokens=5)
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder.geometry, builder.device, builder.block_size = geo, "cuda", geo.block_size
+    builder.max_bs = 32
+    builder._prefill_attention_graph = True
+    builder.cache = PagedAttentionCache(geo, 16, 32, "cuda", max_tokens=token_bucket)
+    for plane in builder.cache.ring_view(0):
+        plane.view(torch.uint8).zero_()
+    buffers = metadata_buffers(32, token_bucket, 1, "cuda", geo)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers)
+    slots = [7, 1, 4, 9, 2, 6, 3, 8, 5]
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        is_final_chunk=None,
+        replaying={},
+        req_ids=tuple(range(len(slots))),
+        state_slots_committed=slots,
+        num_scheduled_tokens=(1,) * len(slots),
+        context_lens=(1,) * len(slots),
+        block_tables=((0,),) * len(slots),
+        total_seqs_num=len(slots),
+        total_tokens_num=len(slots),
+    )
+    # A tail exposed without being published would retain an earlier slot.
+    buffers["v4_meta_state_slot_out"].gpu.fill_(3)
+    counts = builder.prepare_query_metadata(
+        np.asarray(batch.num_scheduled_tokens, dtype=np.int32),
+        running_bs,
+        token_bucket,
+        is_prefill=True,
+    )
+    for name, width in counts.items():
+        buffers[name].copy_to_gpu(width)
+    metadata, _ = builder.prepare_prefill(batch, running_bs, token_bucket)
+
+    # DSpark gathers history at the padded anchor count, then concatenates
+    # that BF16 history with the current block along the token dimension.
+    anchors = torch.zeros(running_bs, dtype=torch.long, device="cuda")
+    layers = torch.tensor([0], device="cuda")
+    history = builder.cache.read_windows(layers, metadata.state_slot_out[:running_bs])[
+        0
+    ]
+    positions = torch.arange(geo.ring_slots, device="cuda").expand(running_bs, -1)
+    step = draft_step(positions, anchors, 5, geo.window_size)
+    keys = history.new_zeros((running_bs, 5, geo.head_dim))
+    query = history.new_zeros((running_bs, 5, 8, geo.head_dim))
+    output = draft_attention(
+        query, history, keys, torch.zeros(8, device="cuda"), step, geo.head_dim**-0.5
+    )
+    torch.testing.assert_close(output, query, rtol=0, atol=0)
+    assert metadata.state_slot_out.tolist() == slots + [0] * (running_bs - len(slots))
+    assert metadata.step.slots.tolist() == slots + [0] * (token_bucket - len(slots))
+    assert metadata.state_slot_out.data_ptr() == metadata.step.slots.data_ptr()
+
+
 @pytest.mark.parametrize("publication", ["unbound", "direct", "packed"])
 def test_prefill_replay_boundaries_publish_before_layers(monkeypatch, publication):
     """Resumed/empty transitions reuse addresses, with no layer-local upload."""

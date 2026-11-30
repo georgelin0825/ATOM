@@ -869,12 +869,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         attention_bs = self.query_metadata_bs(
             running_bs, running_tokens, is_prefill=prefill_graph
         )
-        # Published in span order, including the private dummy slots used at
-        # startup.
+        # The target reads one slot per attention row. DSpark reads one per
+        # padded request. Publish both views from the same fixed-address table.
         state_slot_out = self._populate_state_slot_mappings(
             SimpleNamespace(state_slots_committed=[span.slot for span in spans]),
             len(spans),
-            attention_bs,
+            max(attention_bs, running_bs),
             publication_group=group,
         )
         # One plan per ratio for the whole batch, into the fixed-address
@@ -972,6 +972,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             cache,
             step,
             rows,
+            state_slot_out=state_slot_out[:running_bs],
             dummy=batch.is_dummy_run,
             token_mask=token_mask,
             served_by_round=service,
@@ -1125,6 +1126,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         step,
         rows,
         *,
+        state_slot_out,
         dummy,
         token_mask,
         image_mask=None,
@@ -1142,7 +1144,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         metadata.block_table_rows = rows
         # A bounded replay's `QueryRows`, while a layer runs on some rows only
         metadata.queries = None
-        metadata.state_slot_out = step.slots
+        metadata.state_slot_out = state_slot_out
         metadata.dummy = dummy
         metadata.token_mask = token_mask
         metadata.image_mask = image_mask
@@ -1407,6 +1409,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             metadata.cache,
             step,
             metadata.block_table_rows[rs],
+            state_slot_out=step.slots,
             dummy=metadata.dummy,
             token_mask=metadata.token_mask[ts],
             image_mask=(
