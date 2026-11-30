@@ -47,8 +47,9 @@ def _same(a, b):
     assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
-# Chunks across `hc_rows` (<= 2 rows), both `hc_combine_norm` kernels (below
-# and above 256 rows) and the tiled `hc_gated_mean`.
+# Chunks cover `hc_rows` (<= 2 rows and the gated gfx942 BF16 M4 shape),
+# both `hc_combine_norm` kernels (below and above 256 rows), and the tiled
+# `hc_gated_mean`.
 BOUNDS = [0, 2, 3, 7, 200, 457, 1700, 3001]
 
 
