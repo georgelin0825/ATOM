@@ -438,6 +438,9 @@ def host_project(key: EngramBuild, t, tid, lds, rank, emb, w, ws, parts):
 
 
 def build_engram(key: EngramBuild):
+    # mode 1 (the projection alone) runs inside a host layer's launch only
+    # (``host_project``)
+    assert key.mode != 1, key
     keyed = key_tuple(key, SOURCES)
     peer = peer_offsets(key.step_rows, Dims(key.tp))
     name = kernel_symbol(
@@ -475,8 +478,7 @@ def build_engram(key: EngramBuild):
         }  # fmt: skip
         if const_expr(key.mode != 2):
             project(c)
-        if const_expr(key.mode != 1):
-            gates(c)
+        gates(c)
         _ = keyed
 
     @launcher(name)

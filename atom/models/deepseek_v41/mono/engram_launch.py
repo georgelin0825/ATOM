@@ -8,9 +8,6 @@ step's on this rank's own columns of every row; a token-parallel step's on the
 rank's own rows; TP 1 every row. A layer or a step it is not built for keeps
 the original."""
 
-import logging
-import os
-
 import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
@@ -18,12 +15,6 @@ from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN
 from atom.mono.runtime.uncached import uncached_bytes
 
-logger = logging.getLogger("atom")
-# ``ATOM_H_H2_CHECK=1`` (off by default; read once, at ``MonoEngram.bind``):
-# on every eager step whose Engram projection a host layer ran, the host's
-# partials are compared bitwise with a projection launch's on the same inputs,
-# and (the negative control) with the other Engram layer's (``_check``)
-CHECK_ENV = "ATOM_H_H2_CHECK"
 
 # the FP8 linear attributes that decide the weight's stored layout: the
 # Engram projection must keep the one K1's ``wqkv_a`` (which the mono GEMV
@@ -96,8 +87,6 @@ class MonoEngram:
 
     def __init__(self, blocks: dict, eps: float, tp: int, max_rows: int, dev) -> None:
         self.blocks, self.eps, self.tp = blocks, eps, tp
-        # the hosted projection's bitwise check (``CHECK_ENV``), fixed at bind
-        self.check = os.environ.get(CHECK_ENV) == "1"
         self.max_rows = max_rows
         self.parts = uncached_bytes(eg.parts_bytes(max_rows, tp), dev)
         # each layer's projection partials, where a host layer projects
@@ -115,14 +104,10 @@ class MonoEngram:
         rows' every column)."""
         key = eg.EngramBuild(rows=rows, tp=self.tp, eps=self.eps, split=split)
         # both stages; the gate alone, after a host layer's projection
-        out = {
+        return {
             "full": eg.build_engram(key),
             "gate": eg.build_engram(eg.EngramBuild(**{**key.__dict__, "mode": 2})),
         }
-        if self.check:
-            # (``CHECK_ENV``) the projection launch alone, the reference
-            out["proj"] = eg.build_engram(eg.EngramBuild(**{**key.__dict__, "mode": 1}))
-        return out
 
     def host_args(self, layer_id, metadata, t0=0, joined=False):
         """The compressor-slot arguments of the layer hosting Engram layer
@@ -182,42 +167,9 @@ class MonoEngram:
             "peers": peer_args["peers"], "rank": peer_args["rank"], "layer": layer_id,
             "epoch": peer_args["epoch"],
         }  # fmt: skip
-        if hosted and self.check and not torch.cuda.is_current_stream_capturing():
-            self._check(launcher, layer_id, args, rows)
         build = launcher["gate" if hosted else "full"]
         _run_compiled(build, *eg.ABI.pack(args), torch.cuda.current_stream())
         return True
-
-    def _check(self, launcher, layer_id, args, rows):
-        """(``CHECK_ENV``, eager steps) The host layer's partials of Engram
-        layer ``layer_id`` against a projection launch's (mode 1) on the same
-        inputs, bitwise, and -- the negative control -- the other Engram
-        layer's partials against the same reference (expected to differ); a
-        tally of (layer, equal, control equal) logged at each new outcome and
-        every 50 checks."""
-        ref = self.__dict__.get("_ref")
-        if ref is None:
-            ref = self._ref = torch.zeros_like(self.parts)
-        n = eg.parts_bytes(rows, self.tp)
-        ref[:n].zero_()
-        _run_compiled(
-            launcher["proj"], *eg.ABI.pack({**args, "parts": ref.data_ptr()}),
-            torch.cuda.current_stream(),
-        )  # fmt: skip
-        got = self.parts_of[layer_id][:n]
-        same = bool(torch.equal(got, ref[:n]))
-        other = [k for k in self.parts_of if k != layer_id][0]
-        ctrl = bool(torch.equal(self.parts_of[other][:n], ref[:n]))
-        cnt = self.__dict__.setdefault("_checks", {})
-        key = (layer_id, same, ctrl)
-        cnt[key] = cnt.get(key, 0) + 1
-        k = sum(cnt.values())
-        if cnt[key] == 1 or k <= 4 or k % 50 == 0:
-            logger.warning(
-                "H2 check: Engram layer %d host partials == projection launch's: %s "
-                "(negative control, layer %d's: %s); tally %s", layer_id, same, other,
-                ctrl, cnt,
-            )  # fmt: skip
 
     def gated(self, rows: int) -> torch.Tensor:
         """The launch's output residual of an S-row step [1, rows, HC, dim]."""

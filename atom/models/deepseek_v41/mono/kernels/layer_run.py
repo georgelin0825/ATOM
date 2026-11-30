@@ -27,8 +27,7 @@ i + 1 is handed over in the launch:
 
 The peer bases and the slice's X8G base are scalar loads before the loop
 (no vector round trip ahead of the first iteration's slice loads). The code is
-warmed once at the launch's entry (``warm_iter``: at every iteration's top
-too). Every other stage waits on its own hand-offs as in a launch (tags apart
+warmed once at the launch's entry. Every other stage waits on its own hand-offs as in a launch (tags apart
 by layer); K1's and K2b's regions are disjoint, so nothing an iteration writes
 early is still read by the one before it.
 """
@@ -125,20 +124,16 @@ RUN_MAX_TOKENS = 12
 
 
 def run_mode() -> int:
-    """``ATOM_MONO_RUN`` (0: no run kernel; 1, the default: the run kernel, its
-    code warmed at the launch's entry only; 2: at every iteration's top too;
-    3: as 1, PND polled before the slice's row loads (a
-    diagnostic))."""
-    return int(os.environ.get("ATOM_MONO_RUN", "1"))
+    """``ATOM_MONO_RUN``: 1, the default, runs each run of ordinary layers as
+    one launch; 0 turns the run kernel off (every layer its own launch)."""
+    mode = int(os.environ.get("ATOM_MONO_RUN", "1"))
+    assert mode in (0, 1), f"ATOM_MONO_RUN={mode}: 0 or 1"
+    return mode
 
 
 @dataclass(frozen=True)
 class RunBuild:
     layer: LayerBuild
-    # the code warm at every iteration's top too (else the launch's entry only)
-    warm_iter: bool
-    # (diagnostic) PND polled before the slice's row loads
-    late: bool = False
 
 
 def runnable(key: LayerBuild) -> bool:
@@ -265,11 +260,7 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     layout = C["layout"]
     layout_a = C["layout_a"]
     layout_b = C["layout_b"]
-    members = C["members"]
     comp = C["comp"]
-    warm = C["warm"]
-    warm_iter = C["warm_iter"]
-    late = C["late"]
     scratch, numa_word, sym, peers, rank, ep = tail
     it = fx.Int32(it)
     tab = LayerTable(ltab, it)
@@ -416,10 +407,6 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     post_layer = tab.i32(145)
     moe_layer = tab.i32(146)
     prev_moe = LayerTable(ltab, fx.max(it - 1, fx.Int32(0))).i32(K_MOE)
-    if const_expr(warm_iter):
-        # (run kernel, warm_iter) every iteration warms the code as a
-        # launch does today; else only the launch's entry does
-        warm_layer_code(warm, tid, bid)
     # the scratch regions' base a value of its own (``sync.fresh_s64``), not
     # a part of the merged kernarg load a compressing build reloads whole
     scratch = fresh_s64(scratch)
@@ -439,13 +426,10 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
 
     # the seam A slice unit's first loads before any peer table's
     # (their readfirstlanes waited on them, the slice's loads after:
-    # a cold round trip in series on every slice's path). At TP8 only (no
-    # gain measured at TP4, whose kernel sits near the VGPR cap). Only where
-    # it prefetches are K1's args made ahead of the tables: every other
-    # build traces as before
-    entry_pre, args_1 = None, None
-    prefetch = pre.shard and pre.slice_x8 and pre.fold and pre.tp == 8
-    assert prefetch, "the run kernel: TP8 sharded slice_x8 folding builds only"
+    # a cold round trip in series on every slice's path)
+    assert pre.shard and pre.slice_x8 and pre.fold and pre.tp == 8, (
+        "the run kernel: TP8 sharded slice_x8 folding builds only"
+    )
     # (run) the reduce -> next iteration's seam A hand-off: PND, this rank's
     # MoE output columns as tagged bf16 pairs at the previous iteration's
     # MoE tag; the run's first iteration takes pend from memory (``k1_pend``,
@@ -454,28 +438,14 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     pnd = sreg(scratch, pnd_off, "pnd")
     mb_p = mailbox(fresh_s32(prev_moe), scratch, pre.diag_off, layout_1, epoch=ep)
     later = it > 0
-    got_late = None
-    if const_expr(late):
-        # (diagnostic, late) PND polled before any of the slice's loads:
-        # its rows (res, gates: the previous iteration's seam F / gate
-        # writes) read only past the previous iteration's reduce
-        unit0 = first_task(bid, 0)
-        own0 = k1.SLICES // pre.tp
-        got_late = pend_poll(
-            mb_p, pnd, s, pre.tp, tid, (unit0 < own0 * pre.tp) & later,
-            fx.min(unit0, own0 * pre.tp - 1) % own0,
-        )  # fmt: skip
-    if const_expr(prefetch):
-        args_1 = k1_args()
-        # hand-off rows this launch rereads (res_pair / gates_pair, res_attn /
-        # gates_attn) at device scope: a CU's resident line of an earlier
-        # iteration is never returned (default policy can return it stale)
-        args_1["hand_cm"] = CM_DEV
-        entry_pre = k1.slice_entry_prefetch(args_1, s, pre.tp, bid, rank)
+    args_1 = k1_args()
+    # hand-off rows this launch rereads (res_pair / gates_pair, res_attn /
+    # gates_attn) at device scope: a CU's resident line of an earlier
+    # iteration is never returned (default policy can return it stale)
+    args_1["hand_cm"] = CM_DEV
+    entry_pre = k1.slice_entry_prefetch(args_1, s, pre.tp, bid, rank)
     # (run) the peer bases and X8G base, loaded once before the loop
     bases, x8b = shared
-    if const_expr(not prefetch):
-        args_1 = k1_args()
     args_1["kvrow"] = kvrow
     args_a = attn_post_args(
         iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
@@ -498,15 +468,10 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     c1, co1 = attn_pre_context(
         pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers, bases=bases
     )
-    if const_expr(late):
-        c1["pend_sel"] = lambda live, j, mem: [
-            later.select(p, m) for p, m in zip(got_late, mem)
-        ]
-    else:
-        c1["pend_sel"] = lambda live, j, mem: [
-            later.select(p, m)
-            for p, m in zip(pend_poll(mb_p, pnd, s, pre.tp, tid, live & later, j), mem)
-        ]
+    c1["pend_sel"] = lambda live, j, mem: [
+        later.select(p, m)
+        for p, m in zip(pend_poll(mb_p, pnd, s, pre.tp, tid, live & later, j), mem)
+    ]
     # (run) the slice's destination X8G base, loaded once before the loop
     c1["x8_dst_base"] = x8b
     # the own-rows view too (token parallel: a copy of ``c1``)
@@ -692,7 +657,7 @@ def _loop(C, ltab, nlay, tid, bid, lds, tls, pnd_off, shared, tail):
 
 
 def build_layer_run(rkey: RunBuild):
-    key, warm_iter, late = rkey.layer, rkey.warm_iter, rkey.late
+    key = rkey.layer
     assert runnable(key), rkey
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline
@@ -717,14 +682,14 @@ def build_layer_run(rkey: RunBuild):
     ranks = rs.dims.ranks
     C = dict(key=key, pre=pre, post=post, s=s, timeline=timeline, key_a=key_a, key_b=key_b, rs=rs,
              layout_1=layout_1, layout=layout, layout_a=layout_a, layout_b=layout_b,
-             members=members, comp=comp, warm=warm, warm_iter=warm_iter, late=late)
+             comp=comp)
 
     @fx.struct
     class Stamps:
         tls: fx.Array[fx.Int64, 1, 16]
 
     name = kernel_symbol(
-        "v41_lrun", s=s, w=int(warm_iter), l=int(late), q=1, hc=1, kv8=int(post.kv_fp8), sh=int(pre.shard),
+        "v41_lrun", s=s, w=0, l=0, q=1, hc=1, kv8=int(post.kv_fp8), sh=int(pre.shard),
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -740,9 +705,8 @@ def build_layer_run(rkey: RunBuild):
     ):  # fmt: skip
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
-        if const_expr(not warm_iter):
-            # the code read into every XCD's L2 once, at the launch's entry
-            warm_layer_code(warm, tid, bid)
+        # the code read into every XCD's L2 once, at the launch's entry
+        warm_layer_code(warm, tid, bid)
         alloc = fx.SharedAllocator()
         tls = alloc.allocate(Stamps).peek().tls.ptr
         smem = alloc.allocate(Parts)

@@ -728,7 +728,7 @@ class V41MonoDecodeRunner:
         if not mode or s > lr.RUN_MAX_TOKENS:
             return {}
         return {
-            key: lr.RunBuild(build, mode == 2, mode == 3)
+            key: lr.RunBuild(build)
             for (key, ratio), build in self._fused_builds(s, numa).items()
             if not ratio and lr.runnable(build)
         }
