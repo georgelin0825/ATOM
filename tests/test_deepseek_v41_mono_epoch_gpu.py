@@ -38,7 +38,9 @@ from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.uncached import uncached_bytes
 
 _spec = importlib.util.spec_from_file_location(
-    "v41_epoch_policy_gpu", Path(__file__).resolve().parent.parent / "epoch_policy.py"
+    "v41_epoch_policy_gpu",
+    Path(__file__).resolve().parents[1]
+    / "atom/models/deepseek_v41/mono/epoch_policy.py",
 )
 ep = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ep)

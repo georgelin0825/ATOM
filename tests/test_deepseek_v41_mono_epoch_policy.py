@@ -7,16 +7,16 @@ import importlib.util
 import re
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent.parent
+MONO = Path(__file__).resolve().parents[1] / "atom/models/deepseek_v41/mono"
 _spec = importlib.util.spec_from_file_location(
-    "v41_epoch_policy", HERE / "epoch_policy.py"
+    "v41_epoch_policy", MONO / "epoch_policy.py"
 )
 ep = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ep)
 
 
 def _const(path, name):
-    m = re.search(rf"^{name}\s*=\s*(\d+)", (HERE / path).read_text(), re.MULTILINE)
+    m = re.search(rf"^{name}\s*=\s*(\d+)", (MONO / path).read_text(), re.MULTILINE)
     assert m, (path, name)
     return int(m.group(1))
 
