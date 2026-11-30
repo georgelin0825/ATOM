@@ -563,12 +563,28 @@ PTB_OOB_WORD = (1 << 29) - 4  # an i32 / f32 element
 PTB_OOB_HALF = (1 << 30) - 8  # a bf16 element
 
 
-def _ld_live(ptr, nbytes, i, live, dtype, oob):
+def _ld_live(ptr, nbytes, i, live, dtype, oob, cm=0):
     """Element ``i`` of a ``nbytes`` buffer, at ``oob`` (out of range)
-    where ``live`` is false: ``ld_i32`` / ``ld_f32`` / ``ld_bf``'s load."""
+    where ``live`` is false: ``ld_i32`` / ``ld_f32`` / ``ld_bf``'s load
+    (``cm``: its cache policy; 0 the default)."""
+    if cm:
+        return bo.buffer_load(
+            rsrc(ptr, nbytes), live.select(i, fx.Int32(oob)), vec_width=1, dtype=dtype,
+            cache_modifier=cm,
+        )
     return bo.buffer_load(
         rsrc(ptr, nbytes), live.select(i, fx.Int32(oob)), vec_width=1, dtype=dtype
     )
+
+
+def _ld_hand(ptr, i, dtype, cm):
+    """Element ``i`` of a hand-off buffer: ``ld_i32`` / ``ld_f32``'s load at
+    cache policy ``cm`` (``hand_cm``: CM_DEV in a launch that rereads its own
+    hand-offs -- a CU's resident line of the previous iteration is never
+    returned; 0, the default policy, elsewhere)."""
+    if cm:
+        return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype, cache_modifier=cm)
+    return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype)
 
 
 def slice_direct_loads(c, c0, q):
@@ -576,19 +592,26 @@ def slice_direct_loads(c, c0, q):
     every stream's residual pair (a word); its own streams' comb columns,
     post and pre gates."""
     a = c["args"]
+    # the launch's own hand-off rows reread by the same CU (run kernel):
+    # device scope (``hand_cm``); else the default policy
+    hcm = a.get("hand_cm", 0)
     split = slice_split(c["S"])
     g = q % split
     p = q // split
     t = p // (COLS // 2)
     col = c0 + 2 * (p % (COLS // 2))
-    res = [ld_i32(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2) for h in range(HC)]
+    res = [
+        fx.Int32(_ld_hand(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2, T.i32, hcm))
+        for h in range(HC)
+    ]  # fmt: skip
     own = range(HC // split)
     o = [g * (HC // split) + j for j in own]
     cm = [
-        [ld_f32(a["comb_in"], (t * HC + h) * HC + o[j]) for h in range(HC)] for j in own
-    ]
-    post = [ld_f32(a["post_in"], t * HC + o[j]) for j in own]
-    pre = [ld_f32(a["pre_in"], t * HC + o[j]) for j in own]
+        [fx.Float32(_ld_hand(a["comb_in"], (t * HC + h) * HC + o[j], T.f32, hcm)) for h in range(HC)]
+        for j in own
+    ]  # fmt: skip
+    post = [fx.Float32(_ld_hand(a["post_in"], t * HC + o[j], T.f32, hcm)) for j in own]
+    pre = [fx.Float32(_ld_hand(a["pre_in"], t * HC + o[j], T.f32, hcm)) for j in own]
     return res, cm, post, pre
 
 
@@ -596,7 +619,7 @@ def slice_direct_loads_live(c, c0, q, live):
     """``slice_direct_loads`` for the entry prefetch
     (``slice_entry_prefetch``): the loads out of range where ``live`` is
     false (each buffer's resource sized to its S rows), and the pair's two
-    ``pend`` values too (``pend_value``'s, from ``pend``)."""
+    ``pend`` values too (``pend_value``'s)."""
     a = c["args"]
     s = c["S"]
     split = slice_split(s)
@@ -606,11 +629,14 @@ def slice_direct_loads_live(c, c0, q, live):
     col = c0 + 2 * (p % (COLS // 2))
     own = range(HC // split)
     o = [g * (HC // split) + j for j in own]
+    # the launch's own hand-off rows (``hand_cm``, run kernel):
+    # device scope; pend (the previous launch's, or discarded) as before
+    hcm = a.get("hand_cm", 0)
     i32 = lambda name, i, n: fx.Int32(
-        _ld_live(a[name], n, i, live, T.i32, PTB_OOB_WORD)
+        _ld_live(a[name], n, i, live, T.i32, PTB_OOB_WORD, hcm)
     )
     f32 = lambda name, i, n: fx.Float32(
-        _ld_live(a[name], n, i, live, T.f32, PTB_OOB_WORD)
+        _ld_live(a[name], n, i, live, T.f32, PTB_OOB_WORD, hcm)
     )
     bf = lambda name, i, n: fx.Float32(
         fx.BFloat16(_ld_live(a[name], n, i, live, T.bf16, PTB_OOB_HALF))
@@ -2320,6 +2346,11 @@ def run_attn_pre(
     wqb_per_cta = dims.wqb_tasks // BLOCKS
     fused = c["fused"]
     slice_x8 = c.get("slice_x8", False)
+    # (run kernel) the destination's X8G base loaded by the caller
+    x8_dst_base = c.get("x8_dst_base")
+    # (run kernel) pend from the run's previous iteration (PND) or, the run's
+    # first, the prefetched memory values (``layer_run``)
+    pend_sel = c.get("pend_sel")
     enter_stage("k1.slice")
     # a sharded seam (the layer kernel): this rank's quarter of the slices,
     # the same tasks its seam F runs (their SDONE local)
@@ -2338,8 +2369,21 @@ def run_attn_pre(
         if const_expr(slice_x8):
             # the destination rank's X8G, once a task (not every rank's held
             # through the fold: SGPRs)
-            c["x8_dst"] = preg(load_ptr64(c["x8_peers"], c["dst"]), 0, "x8g")
+            if const_expr(x8_dst_base is None):
+                c["x8_dst"] = preg(load_ptr64(c["x8_peers"], c["dst"]), 0, "x8g")
+            else:
+                c["x8_dst"] = preg(x8_dst_base, 0, "x8g")
         task = c["rank"] * own + unit % own
+        if const_expr(pend_sel is not None):
+            # (run kernel) the entry prefetch loaded pend from memory (the
+            # run's first iteration's): polled now, past the slice's other
+            # loads, and selected (``layer_run``)
+            assert entry_pre is not None
+            (pre_fns, pre_rows), pre_wns = entry_pre
+            pend_got = pend_sel(
+                unit < units, fx.min(unit, units - 1) % own, pre_rows[4]
+            )
+            entry_pre = ((pre_fns, (*pre_rows[:4], pend_got)), pre_wns)
         if unit < units:
             if const_expr(entry_pre is not None):
                 # its first loads issued at the kernel's entry, before
@@ -2569,7 +2613,7 @@ def attn_pre_smem(key: AttnPreBuild) -> dict:
     return members
 
 
-def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers):
+def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers, bases=None):
     """K1's stage context ``c`` and the one its seam stages run on (``co``: a
     token-parallel build's own-rows view, else ``c``); ``lds`` the
     ``attn_pre_smem`` member views by name."""
@@ -2595,7 +2639,12 @@ def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers):
     c["rank"], c["sym"] = rank, sym
     if const_expr(key.shard):
         peer = peer_offsets(s, dims)
-        shard_seam(c, peer, peer_bases(peers, key.tp), sym, key.tp, "pmixg")
+        # (run kernel) the caller's peer bases where it has them: one
+        # table load a launch (every iteration of a run reuses them)
+        shard_seam(
+            c, peer, peer_bases(peers, key.tp) if bases is None else bases, sym,
+            key.tp, "pmixg",
+        )
         if const_expr(key.slice_x8):
             c["slice_x8"] = True
             c["x8_peers"] = peers
