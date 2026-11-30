@@ -2490,6 +2490,7 @@ def _paged_proposer(
             kv_cache_dtype="bf16",
             decode_context_parallel_size=dcp,
             kv_cache_block_size=block_size,
+            speculative_config=types.SimpleNamespace(draft_kv_dtype="bf16"),
         ),
         drafter=p,
         forward_vars={
@@ -3312,6 +3313,7 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
         kv_transfer_config={},
         enable_rapidserve=False,
         disagg_is_decode=False,
+        enable_mixed_prefill_decode=False,
     )
     p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
     p.device = torch.device("cuda")
