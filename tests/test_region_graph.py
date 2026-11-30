@@ -6,6 +6,7 @@ computes eagerly, with regions that read live host state and run on side
 streams."""
 
 import gc
+import weakref
 from collections import namedtuple
 from types import SimpleNamespace
 
@@ -357,18 +358,35 @@ def test_a_recording_drains_the_nccl_watchdog_before_it_captures(context, monkey
 
 
 @torch.inference_mode()
-def test_live_arguments_are_read_at_replay_not_recorded(context):
-    step = {"value": SimpleNamespace(scale=1.0)}
+@pytest.mark.parametrize("conditional", [False, True], ids=["eager", "conditional"])
+def test_live_arguments_are_read_at_replay_not_recorded(context, conditional):
+    class State:
+        def __init__(self, scale):
+            self.scale = scale
+            self.table = torch.empty(8, device="cuda")
+
+    state = State(1.0)
+    recorded_state, recorded_table = weakref.ref(state), weakref.ref(state.table)
+    use_graph = True
+
+    def live():
+        return {"state": state}
+
+    region = (
+        conditional_region(condition=lambda: use_graph, live=live)
+        if conditional
+        else eager_region(live=live)
+    )
 
     class Owner:
-        @eager_region(live=lambda: {"state": step["value"]})
+        @region
         def scaled(self, x: torch.Tensor, state):
             return x * state.scale
 
     owner = Owner()
 
     def forward(x):
-        return owner.scaled(x + 1.0, step["value"]) - 1.0
+        return owner.scaled(x + 1.0, state) - 1.0
 
     x = torch.randn(8, 16, device="cuda")
     stream = torch.cuda.Stream()
@@ -380,7 +398,10 @@ def test_live_arguments_are_read_at_replay_not_recorded(context):
     torch.cuda.current_stream().wait_stream(stream)
     context.main_stream = torch.cuda.current_stream()
 
-    step["value"] = SimpleNamespace(scale=3.0)  # a new object, as a new step is
+    state = State(3.0)
+    assert recorded_state() is None
+    assert recorded_table() is None
+    use_graph = False
     torch.testing.assert_close(segments.replay().clone(), forward(x), rtol=0, atol=0)
 
 

@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # Audited DPA conditional capture: plugin_config disables the native branch,
 # so the plugin retains its existing eager preparation/MLA and identical math.
 CORE_PREPARE_DIGEST = "9aa3c02a741f9b0b"
-CORE_FORWARD_DIGEST = "4e290b29408515d7"
+CORE_FORWARD_DIGEST = "b22e0d992e63e63e"
 
 
 @pytest.fixture

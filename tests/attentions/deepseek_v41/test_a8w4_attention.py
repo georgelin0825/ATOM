@@ -592,9 +592,14 @@ def test_native_token_graph_replays_different_request_counts(
 
     fused_calls = []
     fused_prepare = cache_module.prefill_rope_window
+    # Python hooks run only at capture. Device counters also see a replay
+    # over padding, even when no cache bytes or live output rows change.
+    region_calls = torch.zeros(2, dtype=torch.int32, device="cuda")
 
     def track_fused(*args, **kwargs):
         fused_calls.append(torch.cuda.is_current_stream_capturing())
+        if conditional_graph and fused_calls[-1]:
+            region_calls[0].add_(1)
         return fused_prepare(*args, **kwargs)
 
     monkeypatch.setattr(cache_module, "prefill_rope_window", track_fused)
@@ -633,6 +638,8 @@ def test_native_token_graph_replays_different_request_counts(
 
     def track_attention(*args, **kwargs):
         attention_calls.append(torch.cuda.is_current_stream_capturing())
+        if conditional_graph and attention_calls[-1]:
+            region_calls[1].add_(1)
         return attend(*args, **kwargs)
 
     monkeypatch.setattr(attention_module, "sparse_attn_v41_paged_2src", track_attention)
@@ -756,9 +763,16 @@ def test_native_token_graph_replays_different_request_counts(
             graph_commit_calls.clear()
             index_calls.clear()
             fused_calls.clear()
+            if conditional_graph:
+                region_calls.zero_()
             got = graph.replay((fresh_q, fresh_kv)).clone()
             # Validate after replay has been enqueued: a host-side assertion in
             # the side-stream scorer could hide a missing graph dependency.
+            if conditional_graph:
+                calls = group_size if requests and is_prefill else 0
+                assert region_calls.tolist() == [calls, calls]
+                if not requests:
+                    torch.testing.assert_close(got, fresh_q, rtol=0, atol=0)
             if ratio and requests:
                 visible = ((step.positions + 1) // ratio).clamp_max(4)
                 torch.testing.assert_close(

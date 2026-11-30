@@ -86,9 +86,16 @@ class _EagerStep:
     """One region call in a recording: same tensors, live context, result
     delivered to the address the next segment reads."""
 
-    def __init__(self, fn, arguments, live, stream, target):
-        self._fn, self._arguments, self._live = fn, arguments, live
-        self._stream, self._target = stream, target
+    def __init__(self, fn, args, kwargs, live, stream, target):
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+        # Both eager calls and conditional fallbacks read these keys afresh.
+        # Keeping the capture-time step would pin its tables for this bucket.
+        taken_live = () if live is None else live().keys()
+        self._arguments = {
+            k: _weak(v) for k, v in bound.arguments.items() if k not in taken_live
+        }
+        self._fn, self._live, self._stream = fn, live, stream
+        self._target = None if target is None else weak_ref_tensor(target)
 
     def __call__(self):
         if self._stream is None:
@@ -204,24 +211,7 @@ class _Recorder:
             _local.recorder = self
         self.begin()
         delivered = self._deliver(result, args, kwargs)
-        bound = inspect.signature(fn).bind(*args, **kwargs)
-        # A replay reads what ``live`` returns afresh, so the recording keeps
-        # none of it: a step it held would keep that bucket's step-sized
-        # tables alive, one set per bucket beside the shared pool.
-        taken_live = () if live is None else live().keys()
-        self._steps.append(
-            _EagerStep(
-                fn,
-                {
-                    k: _weak(v)
-                    for k, v in bound.arguments.items()
-                    if k not in taken_live
-                },
-                live,
-                stream,
-                None if delivered is None else weak_ref_tensor(delivered),
-            )
-        )
+        self._steps.append(_EagerStep(fn, args, kwargs, live, stream, delivered))
         if stream is not None:
             self._pending.setdefault(stream, []).append((args, kwargs, delivered))
         return delivered
@@ -237,14 +227,7 @@ class _Recorder:
                 raise TypeError("A conditional region returns a tensor or None")
         finally:
             _local.recorder = self
-        bound = inspect.signature(fn).bind(*args, **kwargs)
-        fallback = _EagerStep(
-            fn,
-            {k: _weak(v) for k, v in bound.arguments.items()},
-            live,
-            None,
-            None if output is None else weak_ref_tensor(output),
-        )
+        fallback = _EagerStep(fn, args, kwargs, live, None, output)
         self._steps.append(_ConditionalStep(condition, segments, fallback))
         self.begin()
         return output

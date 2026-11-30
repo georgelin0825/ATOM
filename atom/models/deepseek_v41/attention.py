@@ -82,14 +82,20 @@ def _live_rows():
     return {**_live_step(), "queries": metadata.queries}
 
 
-def _prefill_graph_active():
-    """A host-only branch, evaluated against this rank's live forward."""
-    metadata = forward_context.get_forward_context().attn_metadata
+def _use_prefill_graph(step, queries):
+    # An empty capture or warmup must build the real region. An empty rank
+    # joining a peer's prefill at serving time only carries padding.
     return (
-        metadata.step.prefill_attention_graph
-        and not metadata.step.decode
-        and metadata.queries is None
+        getattr(step, "prefill_attention_graph", False)
+        and not step.decode
+        and queries is None
+        and (bool(step.requests) or forward_context.get_forward_context().in_hipgraph)
     )
+
+
+def _prefill_graph_active():
+    metadata = forward_context.get_forward_context().attn_metadata
+    return _use_prefill_graph(metadata.step, metadata.queries)
 
 
 def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
@@ -706,14 +712,7 @@ class Attention(nn.Module):
     def _prepare_fused_attention_rows(
         self, q, kv, qr, qr_scale, cache, step, rope, queries
     ):
-        graph = (
-            getattr(step, "prefill_attention_graph", False)
-            and not step.decode
-            and queries is None
-            and (
-                bool(step.requests) or forward_context.get_forward_context().in_hipgraph
-            )
-        )
+        graph = _use_prefill_graph(step, queries)
         if not step.requests and not graph:
             self._zero_mxfp8(qr, qr_scale)
             return
@@ -794,7 +793,7 @@ class Attention(nn.Module):
     def _prepare_prefill_conditional(
         self, query, kv_normed, query_fp8, cache, step, rope, queries, *, a8w4
     ):
-        if not step.prefill_attention_graph or step.decode or queries is not None:
+        if not _use_prefill_graph(step, queries):
             self._prepare_attention_live(query, kv_normed, cache, step, rope, queries)
             return
         cache.rope_quant_window(
@@ -814,7 +813,7 @@ class Attention(nn.Module):
         out=None,
         out_scale=None,
     ):
-        if not step.prefill_attention_graph or step.decode or queries is not None:
+        if not _use_prefill_graph(step, queries):
             return self._attend(
                 query,
                 cache,
