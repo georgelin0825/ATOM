@@ -23,12 +23,6 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from atom.models.deepseek_v41.mono.epoch_policy import (
-    CODED_TAG_BITS,
-    CODED_TAG_MASK,
-    EPOCH_MASK,
-    TAG_BITS,
-)
 from atom.mono.device.numa import local_copy, xcc_id
 from atom.mono.device.ops import rsrc, traced, uniform
 from atom.mono.device.sync import (
@@ -240,7 +234,16 @@ def _batch_values(specs, kind):
 # ``epoch_begin``). Every V4.1 launch tag (layer + 1, POST_TAG0 / MOE_TAG0 + layer + 1, HEAD_TAG, GATHER_TAG + call,
 # CTX_TAG) is below 1 << TAG_BITS, so the low byte of a live tag is never 0 (zeroed memory never matches). A coded pair
 # keeps the tag's low CODED_TAG_BITS (16 epoch bits: a stale coded tag repeats only 65536 epochs later, and the step
-# begin's periodic full zero comes first) and its 8-bit code above them (``epoch_policy``).
+# begin's periodic full zero, every FULL_EVERY epochs, comes first) and its 8-bit code above them.
+TAG_BITS = 8
+CODED_TAG_BITS = 24
+CODED_TAG_MASK = (1 << CODED_TAG_BITS) - 1
+EPOCH_MASK = (1 << (32 - TAG_BITS)) - 1
+# a power of two (``epoch_begin`` tests ``e & (FULL_EVERY - 1)``)
+FULL_EVERY = 1 << 15
+assert FULL_EVERY & (FULL_EVERY - 1) == 0 and FULL_EVERY < 1 << (
+    CODED_TAG_BITS - TAG_BITS
+)
 
 
 @traced

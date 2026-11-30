@@ -32,7 +32,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import Int32, Int64
 
-from atom.models.deepseek_v41.mono.epoch_policy import FULL_EVERY
+from atom.models.deepseek_v41.mono.kernels.mailbox import FULL_EVERY
 from atom.mono.device.ops import (
     CM_DEV,
     CM_SYS,
@@ -82,7 +82,7 @@ def _build(key: EpochBeginBuild):
         source_digest(
             "mono",
             "models/deepseek_v41/mono/epoch_begin.py",
-            "models/deepseek_v41/mono/epoch_policy.py",
+            "models/deepseek_v41/mono/kernels/mailbox.py",
         ),
     )
     name = kernel_symbol("v41_epoch_begin", tp=tp, debug=int(debug))

@@ -8,7 +8,9 @@ plain layer's does not, so K2b's regions sit elsewhere -- and one build's
 tagged pairs at another's queue offset start that count past zero: the launch
 skips its first units and waits for ever on what they would have written (the
 133K-context hang, 2026-11-20). The queues live outside every build's layout,
-a launch its own words. CPU only."""
+a launch its own words. The target's slim step begin zeroes only these words:
+every other hand-off is told apart by its tag's epoch (``kernels.mailbox``),
+which sits above every launch tag. CPU only."""
 
 import itertools
 
@@ -18,7 +20,11 @@ pytest.importorskip("flydsl")
 
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.runner import MOE_TAG0
+from atom.models.deepseek_v41.mono.kernels.col_gather import GATHER_TAG
+from atom.models.deepseek_v41.mono.kernels.draft_ctx import CTX_TAG
+from atom.models.deepseek_v41.mono.kernels.draft_head import HEAD_TAG
+from atom.models.deepseek_v41.mono.kernels.mailbox import TAG_BITS
+from atom.models.deepseek_v41.mono.runner import MOE_TAG0, POST_TAG0
 
 
 def _post_key(rows, tp, bound):
@@ -59,3 +65,18 @@ def test_a_launchs_queue_words_sit_in_separate_cache_lines():
             (base + i * k2b.QUEUE_REGION) // CACHE_LINE for i in range(len(k2b.QUEUES))
         }
         assert len(lines) == len(k2b.QUEUES)
+
+
+def test_every_launch_tag_sits_below_the_epoch_bits():
+    # a 40-layer step's last K1 / K2a / K2b tags, the draft head's, the column
+    # gather's eight calls, the draft context's
+    layers = 40
+    tags = [
+        layers,
+        POST_TAG0 + layers,
+        MOE_TAG0 + layers,
+        HEAD_TAG,
+        GATHER_TAG + 8,
+        CTX_TAG,
+    ]
+    assert 0 < min(tags) and max(tags) < 1 << TAG_BITS, tags
