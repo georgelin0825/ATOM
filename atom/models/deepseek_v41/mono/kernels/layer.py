@@ -72,7 +72,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 )
 from atom.models.deepseek_v41.mono.kernels.code_warm import warm_code
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, LINE_BYTES, Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import IQ_GROUPS, iq_in_place
 from atom.models.deepseek_v41.mono.kernels.layer_post import (
     LayerPostBuild,
@@ -256,7 +256,7 @@ def scratch_layouts(key: LayerBuild) -> tuple[dict, dict]:
         for name, n in cp.scratch_pairs(s):
             assert name not in pre and name not in post
             pairs[name] = n
-    pre.update(pair_layout(pairs.items(), start=end))
+    pre.update(pair_layout(pairs.items(), align=LINE_BYTES, start=end))
     return pre, post
 
 

@@ -65,7 +65,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     shard_seam,
 )
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, LINE_BYTES, Dims
 from atom.models.deepseek_v41.mono.kernels.layer import (
     CODE_WARM_SPAN,
     FLAGS,
@@ -172,7 +172,8 @@ def run_scratch_layouts(rkey: RunBuild):
     pre, post = scratch_layouts(rkey.layer)
     end = max(o + n for layout in (pre, post) for o, n in layout.values())
     pre = dict(pre)
-    pre.update(pair_layout([("pnd", pnd_pairs(rkey.layer))], start=end))
+    pnd = [("pnd", pnd_pairs(rkey.layer))]
+    pre.update(pair_layout(pnd, align=LINE_BYTES, start=end))
     return pre, post
 
 

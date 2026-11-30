@@ -89,6 +89,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 )
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import (
+    LINE_BYTES,
     ROUTE_COPIES,
     SHARED_INTER,
     UG_PART,
@@ -261,11 +262,11 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         # down by unit: a CTA's ug-tasks-done flag (``down_by_unit``)
         "ugc": BLOCKS,
     }
-    return pair_layout(pairs.items())
+    return pair_layout(pairs.items(), align=LINE_BYTES)
 
 
 def scratch_bytes(key: MoeBuild) -> int:
-    return sum(n for _, n in scratch_layout(key).values())
+    return max(o + n for o, n in scratch_layout(key).values())
 
 
 def region_pair(src, t, s, col):

@@ -9,6 +9,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     HC,
     HIDDEN,
     KV_DIM,
+    LINE_BYTES,
     Q_RANK,
     ROUTE_COPIES,
     TOPK,
@@ -85,7 +86,8 @@ def peer_layout(tokens: int, d: Dims) -> dict[str, tuple[int, int]]:
             # the draft's context projection (``draft_ctx``): every group
             # rank's columns of a row, bf16 pairs [row][hidden / 2]
             ("cx", row),
-        ]
+        ],
+        align=LINE_BYTES,
     )
 
 

@@ -96,6 +96,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HEAD_TILE,
+    LINE_BYTES,
     WOA_ROWS,
     Dims,
 )
@@ -276,7 +277,7 @@ def scratch_layout(key: AttnPostBuild) -> dict[str, tuple[int, int]]:
     }
     out = {name: base[name] for name in ("lin", "lssq", "pmix", "x8", "x8s")}
     start = max(o + n for o, n in base.values())
-    return out | pair_layout(pairs.items(), start=start)
+    return out | pair_layout(pairs.items(), align=LINE_BYTES, start=start)
 
 
 def scratch_bytes(key: AttnPostBuild) -> int:

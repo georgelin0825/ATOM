@@ -51,7 +51,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import (
 )
 from atom.models.deepseek_v41.mono.kernels.attn_pre import shard_seam
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.models.deepseek_v41.mono.kernels.dims import Dims, line_up
 from atom.models.deepseek_v41.mono.kernels.index_score import await_candidates
 from atom.models.deepseek_v41.mono.kernels.mailbox import epoch_of, preg
 from atom.models.deepseek_v41.mono.kernels.moe import (
@@ -186,8 +186,9 @@ class LayerPostBuild:
 def moe_base(key_a) -> int:
     """K2b's scratch offset: past K2a's regions, in a launch of its own as in
     this one. Its regions are not all tagged pairs (the ug queue counts from
-    the step's clear), so none may lie under K1's or K2a's."""
-    return k2a.scratch_bytes(key_a)
+    the step's clear), so none may lie under K1's or K2a's; on a line of its
+    own, as K2b's regions are placed from it (``LINE_BYTES``)."""
+    return line_up(k2a.scratch_bytes(key_a))
 
 
 # K2a's arguments, K2b's but its input (x: K2a's ``normed``), the shared tail
@@ -207,8 +208,8 @@ def scratch_layout(key: LayerPostBuild) -> dict[str, tuple[int, int]]:
     moe = k2b.scratch_layout(key_b)
     for name, (off, n) in moe.items():
         out[name] = (base + off, n)
-    end = base + sum(n for _, n in moe.values())
-    out["xrdy"] = (end, key.moe_tokens * 8)
+    end = base + max(o + n for o, n in moe.values())
+    out["xrdy"] = (line_up(end), key.moe_tokens * 8)
     return out
 
 

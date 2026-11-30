@@ -56,6 +56,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     HEAD_DIM,
     HIDDEN,
     KV_DIM,
+    LINE_BYTES,
     Q_RANK,
     Dims,
     kvrow_scale0,
@@ -358,11 +359,11 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
         "qx8s": tokens * Q_RANK // 32,
         **indexer_pairs(tokens, HIDDEN),
     }
-    return pair_layout(pairs.items())
+    return pair_layout(pairs.items(), align=LINE_BYTES)
 
 
 def scratch_bytes(tokens: int) -> int:
-    return sum(n for _, n in scratch_layout(tokens).values())
+    return max(o + n for o, n in scratch_layout(tokens).values())
 
 
 def fma(a, b, c):

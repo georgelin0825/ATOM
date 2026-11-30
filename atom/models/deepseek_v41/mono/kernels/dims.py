@@ -28,6 +28,15 @@ KV_FP8_ROW_BYTES = KV_DIM + KV_DIM // 32
 # the compressed entry it completes
 KVROW_KINDS = 2
 
+# a mailbox region's alignment (``pair_layout``'s ``align``): a 128-byte line,
+# so no two regions -- written by different CTAs or ranks -- share a line
+LINE_BYTES = 128
+
+
+def line_up(nbytes: int) -> int:
+    """``nbytes`` rounded up to a whole line (``LINE_BYTES``)."""
+    return -(-nbytes // LINE_BYTES) * LINE_BYTES
+
 
 def kvrow_bytes(rows: int, kv_fp8: bool) -> int:
     """The layer kernel's ``kvrow`` for a step of ``rows`` rows, laid out as the

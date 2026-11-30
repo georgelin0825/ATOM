@@ -45,7 +45,12 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.kernels.dims import HEAD_DIM, HIDDEN, kvrow_scale0
+from atom.models.deepseek_v41.mono.kernels.dims import (
+    HEAD_DIM,
+    HIDDEN,
+    LINE_BYTES,
+    kvrow_scale0,
+)
 from atom.models.deepseek_v41.mono.kernels.index_query import FP4_MIN_AMAX, _e2m1
 from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, epoch_of, sreg
 from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
@@ -119,7 +124,7 @@ def scratch_pairs(rows: int) -> list[tuple[str, int]]:
 def scratch_layout(rows: int) -> dict[str, tuple[int, int]]:
     """The launch's mailboxes in its scratch (device scope, zeroed at the
     step's begin), region -> (byte offset, bytes) (``scratch_pairs``)."""
-    return pair_layout(scratch_pairs(rows))
+    return pair_layout(scratch_pairs(rows), align=LINE_BYTES)
 
 
 def scratch_bytes(rows: int) -> int:
