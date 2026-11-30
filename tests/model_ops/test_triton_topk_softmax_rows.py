@@ -74,3 +74,75 @@ def test_cutoff_counts_the_cus(arch, cus, max_rows, topK, gpu):
     gpu(arch, cus)
     assert topK.triton_topk_softmax_rows(512, 10, True, 1, "sigmoid") == max_rows
     assert topK.triton_topk_softmax_rows(32, 4, True, 0, None) == max_rows
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ({"rows": 1}, "triton"),
+        ({"rows": 2}, "triton"),
+        ({"rows": 3}, "triton"),
+        ({"rows": 4}, "triton"),
+        ({"rows": 0}, "aiter"),
+        ({"rows": 5}, "aiter"),
+        ({"dtype": "float16"}, "aiter"),
+        ({"dtype": "float32"}, "aiter"),
+        ({"width": 257}, "aiter"),
+        ({"topk": 8}, "aiter"),
+        ({"renormalize": False}, "aiter"),
+        ({"scoring": None}, "aiter"),
+        ({"shared": 2, "width": 514}, "aiter"),
+        ({"input_stride": 2}, "aiter"),
+        ({"weight_stride": 2}, "aiter"),
+        ({"id_stride": 2}, "aiter"),
+        ({"arch": "gfx950"}, "triton"),
+        ({"arch": "gfx1250"}, "aiter"),
+    ],
+)
+def test_gfx942_smallm_dispatch_preserves_shared_storage_and_valid_rows(
+    case, expected, topK, gpu, monkeypatch
+):
+    import aiter
+    import torch
+
+    gpu(case.get("arch", "gfx942"), 304)
+    rows = case.get("rows", 4)
+    width = case.get("width", 513)
+    input_stride = case.get("input_stride", 1)
+    weight_stride = case.get("weight_stride", 1)
+    id_stride = case.get("id_stride", 1)
+    logits = torch.empty(
+        (rows, width * input_stride),
+        dtype=getattr(torch, case.get("dtype", "bfloat16")),
+    )[:, ::input_stride]
+    weights = torch.empty((rows, 12 * weight_stride))[:, ::weight_stride]
+    ids = torch.empty((rows, 12 * id_stride), dtype=torch.int32)[:, ::id_stride]
+    valid_rows = torch.tensor([max(rows - 1, 0)], dtype=torch.int32)
+    calls = []
+
+    def triton_call(*args, **kwargs):
+        calls.append(("triton", args))
+        assert kwargs["renormalize"] == case.get("renormalize", True)
+
+    def aiter_call(*args):
+        calls.append(("aiter", args))
+
+    monkeypatch.setattr(topK, "topk_meta_rows", lambda n: (weights, ids))
+    monkeypatch.setattr(topK, "triton_topk_softmax", triton_call)
+    monkeypatch.setattr(aiter, "topk_softmax", aiter_call, raising=False)
+    result = topK.rocm_aiter_topk_softmax_impl(
+        logits,
+        case.get("topk", 10),
+        case.get("renormalize", True),
+        num_fused_shared_experts=case.get("shared", 1),
+        num_routing_experts=width - case.get("shared", 1),
+        fused_shared_experts_scoring_func=case.get("scoring", "sigmoid"),
+        num_valid_rows=valid_rows,
+    )
+    assert len(calls) == 1
+    path, args = calls[0]
+    assert path == expected
+    assert args[0] is weights
+    assert args[-1] is valid_rows
+    assert any(value is logits for value in args)
+    assert result[0] is weights and result[1] is ids

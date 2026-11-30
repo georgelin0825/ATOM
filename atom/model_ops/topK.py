@@ -302,6 +302,23 @@ def rocm_aiter_topk_softmax_impl(
         num_scored_shared,
         fused_shared_experts_scoring_func,
     )
+    # Narrow gfx942 candidate for the Qwen3.8 MTP verify router. The existing
+    # Triton kernel and shared-expert storage contract remain unchanged.
+    # Other dtypes, geometries and row counts retain their current dispatch.
+    if (
+        get_gfx_runtime() == "gfx942"
+        and 0 < token <= 4
+        and gating_output.dtype == torch.bfloat16
+        and gating_output.shape[1] == 513
+        and topk == 10
+        and renormalize
+        and num_fused_shared_experts == 1
+        and fused_shared_experts_scoring_func == "sigmoid"
+        and gating_output.stride(-1) == 1
+        and topk_weights.stride(-1) == 1
+        and topk_ids.stride(-1) == 1
+    ):
+        triton_max_rows = 4
     if fused_shared_experts_scoring_func is None:
         fused_shared_experts_scoring_func = ""
         fused_shared_experts_for_kernel = 0
