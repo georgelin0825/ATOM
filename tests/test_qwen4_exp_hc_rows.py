@@ -49,7 +49,7 @@ def _same(a, b):
 
 # Chunks across `hc_rows` (<= 2 rows), both `hc_combine_norm` kernels (below
 # and above 256 rows) and the tiled `hc_gated_mean`.
-BOUNDS = [0, 2, 3, 200, 457, 1700, 3001]
+BOUNDS = [0, 2, 3, 7, 200, 457, 1700, 3001]
 
 
 @pytest.mark.parametrize("combine", [False, True])
@@ -127,3 +127,48 @@ def test_hc_combine_norm_h_out_rows(m):
         ops.hc_combine_norm(
             h, weight, 1e-6, HC, block_out, raw, h_out=_nan(m, 2 * HC * HIDDEN)[:, ::2]
         )
+
+
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("inject", [False, True])
+@pytest.mark.parametrize("norm_fp32", [False, True])
+def test_m4_matches_gemm_path(monkeypatch, combine, inject, norm_fp32):
+    """Reuse the measured M4 fixture and the public cross-GEMM tolerance."""
+    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+    if module.get_gfx_runtime() != "gfx942":
+        pytest.skip("M4 dispatch is restricted to gfx942")
+    hc = _hc(monkeypatch, has_block_inject=inject)
+    if norm_fp32:
+        hc.hc_norm.weight.data = hc.hc_norm.weight.data.float()
+    streams = torch.randn(4, HC * HIDDEN, dtype=BF16, device="cuda")
+    pending = (
+        (
+            torch.randn(4, HIDDEN, dtype=BF16, device="cuda"),
+            torch.randn(4, HC, dtype=BF16, device="cuda"),
+        )
+        if combine
+        else None
+    )
+    original = streams.clone()
+    assert module._hc_rows_m4_supported(hc, streams, None)
+    candidate = hc._mix_fused(streams, pending, None)
+    # FP8 consumers must retain their allocating GEMM/quantization path.
+    quant_dtype = torch.float8_e4m3fnuz
+    assert not module._hc_rows_m4_supported(hc, streams, quant_dtype)
+    quant_candidate = hc._mix_fused(streams, pending, quant_dtype)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_hc_rows_m4_supported", lambda *_: False)
+        reference = hc._mix_fused(streams, pending, None)
+        quant_reference = hc._mix_fused(streams, pending, quant_dtype)
+    torch.testing.assert_close(candidate[0], reference[0], atol=2e-2, rtol=2e-2)
+    _same(candidate[2][0], reference[2][0])
+    if inject:
+        torch.testing.assert_close(
+            candidate[2][1], reference[2][1], atol=2e-2, rtol=2e-2
+        )
+    else:
+        assert candidate[2][1] is reference[2][1] is None
+    assert candidate[1] is reference[1] is None
+    for actual, expected in zip(quant_candidate[1], quant_reference[1]):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    _same(streams, original)
