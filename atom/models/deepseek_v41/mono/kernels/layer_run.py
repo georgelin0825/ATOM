@@ -47,7 +47,6 @@ from flydsl.expr.typing import T, Int32, Int64
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
-from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
@@ -72,8 +71,6 @@ from atom.models.deepseek_v41.mono.kernels.layer import (
     FLAGS,
     TL_POINTS,
     LayerBuild,
-    compress_context,
-    compress_stage,
     scratch_layouts,
     warm_layer_code,
     window_rows_tagged,
@@ -286,7 +283,6 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     layout = C["layout"]
     layout_a = C["layout_a"]
     layout_b = C["layout_b"]
-    comp = C["comp"]
     scratch, numa_word, sym, peers, rank, ep = tail
     it = fx.Int32(it)
     tab = LayerTable(ltab, it)
@@ -401,34 +397,6 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     out = tab.i64(108)
     queue_words = tab.i64(109)
     kvrow = tab.i64(110)
-    c_w = tab.i64(111)
-    c_parts = tab.i64(112)
-    c_cplan = tab.i64(113)
-    c_ncap = tab.i32(114)
-    c_wplan = tab.i64(115)
-    c_nwcap = tab.i32(116)
-    c_slots = tab.i64(117)
-    c_kv_state = tab.i64(118)
-    c_score_state = tab.i64(119)
-    c_state_stride = tab.i64(120)
-    c_ring = tab.i32(121)
-    c_ape = tab.i64(122)
-    c_norm_w = tab.i64(123)
-    c_cos = tab.i64(124)
-    c_sin = tab.i64(125)
-    c_pages = tab.i64(126)
-    c_page_stride = tab.i64(127)
-    c_page_scale = tab.i64(128)
-    c_scale_stride = tab.i64(129)
-    c_tables = tab.i64(130)
-    c_table_stride = tab.i32(131)
-    c_per_page = tab.i32(132)
-    c_wk = tab.i64(133)
-    c_k_norm_w = tab.i64(134)
-    c_ivals = tab.i64(135)
-    c_iscales = tab.i64(136)
-    c_latent = tab.i64(137)
-    c_keys = tab.i64(138)
     layer = tab.i32(144)
     post_layer = tab.i32(145)
     moe_layer = tab.i32(146)
@@ -502,9 +470,6 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     c1["x8_dst_base"] = x8b
     # the own-rows view too (token parallel: a copy of ``c1``)
     c1["fused"] = co1["fused"] = True
-    if const_expr(comp is not None):
-        # the compressor reads K1's normed rows in this launch
-        c1["normed_cm"] = co1["normed_cm"] = CM_DEV
     ca = attn_post_context(
         key_a, s, lds, mailbox(post_layer, scratch, post.diag_off, layout, epoch=ep),
         bases, layout_a, scratch, args_a, rank, sym,
@@ -521,10 +486,6 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     c1["kvt_rows"] = co1["kvt_rows"] = ca["kvt_rows"] = kvt_rows
     if const_expr(kvt_rows):
         ca["kvt"], ca["k1_poll_need"] = c1["kvt"], mb_1.poll_need
-    if const_expr(comp is not None):
-        # the attention reads this launch's new entries from ``kvrow``
-        # past their CRDY (``attention._selected_row`` / ``await_selection``)
-        ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, c_ncap, c1["crdy"]
     cb = moe_context(
         s, rs, lds["moe"], mailbox(moe_layer, scratch, post.diag_off, layout, epoch=ep),
         bases, layout_b, scratch, args_b, rank, sym, key_b.numa,
@@ -565,34 +526,10 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     to_owner = k2a.wob_to_owner(ca)
     rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
     gates_at = k2a.seam_a_gates0(s, ca["d"], to_owner, key_a.score0)
-    cc = None
-    if const_expr(comp is not None):
-        cargs = {
-            "w": c_w, "parts": c_parts, "cplan": c_cplan, "ncap": c_ncap,
-            "wplan": c_wplan, "nwcap": c_nwcap, "slots": c_slots,
-            "kv_state": c_kv_state, "score_state": c_score_state,
-            "state_stride": c_state_stride, "ring": c_ring, "ape": c_ape,
-            "norm_w": c_norm_w, "cos": c_cos, "sin": c_sin, "pages": c_pages,
-            "page_stride": c_page_stride, "page_scale": c_page_scale,
-            "scale_stride": c_scale_stride, "tables": c_tables,
-            "table_stride": c_table_stride, "per_page": c_per_page, "wk": c_wk,
-            "k_norm_w": c_k_norm_w, "ivals": c_ivals, "iscales": c_iscales,
-            "latent": c_latent, "keys": c_keys,
-        }  # fmt: skip
-        cc = compress_context(
-            comp, c1, cargs, lds["cp"].cpw.ptr, mb_1, k1_normed, kvrow, tid,
-            bid, s, k1.APART_PROJ0 if key.q_apart else 0,
-        )  # fmt: skip
-    # the compressor: its projection right after K1's norm (its rows the
-    # earliest, the pool's partials with them), its pool / key / ring
-    # tasks after K1's stages; its LDS between barriers
     run_attn_pre(
         c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
-        after_norm=None if comp is None else lambda: compress_stage(cp.project, cc),
         q_apart=key.q_apart, entry_pre=entry_pre,
     )  # fmt: skip
-    if const_expr(comp is not None):
-        compress_stage(cp.plan_rows, cc)
     # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
     tl1 = len(k1.TL_STAGES)
     own_n = s // pre.tp if pre.tok_par else s
@@ -707,7 +644,6 @@ def build_layer_run(rkey: RunBuild):
     members = dict(members_1)
     members.update(members_a)
     members["moe"] = moe_smem(s, rs, False)
-    comp = None
     Parts = lds_union("LayerLds", members)
     warm = CODE_WARM_SPAN > 0
     pnd_off = layout_1["pnd"][0]
@@ -726,7 +662,6 @@ def build_layer_run(rkey: RunBuild):
         layout=layout,
         layout_a=layout_a,
         layout_b=layout_b,
-        comp=comp,
     )
 
     @fx.struct
