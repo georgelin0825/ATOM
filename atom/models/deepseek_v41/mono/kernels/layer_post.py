@@ -296,6 +296,10 @@ def gather_x(cb, t):
     publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
 
 
+# the BF16-pool row count whose build keeps its epoch in a VGPR (``build_layer_post``)
+EPOCH_VGPR_ROWS = 40
+
+
 def build_layer_post(key: LayerPostBuild):
     s, sm = key.tokens, key.moe_tokens
     timeline = key.timeline
@@ -350,7 +354,10 @@ def build_layer_post(key: LayerPostBuild):
         layer: Int32, moe_layer: Int32, tl: Int64, epoch: Int64,
     ):  # fmt: skip
         # the step's epoch: every hand-off of the launch tagged with it (``kernels.mailbox``)
-        ep = epoch_of(epoch)
+        # a 40-row BF16-pool build (the draft runner's 8-request width) holds more than its SGPRs with the epoch
+        # in one: LLVM left an unreferenced spill slot, read as scratch, so the runtime declined it; its epoch
+        # stays in a VGPR (the other builds' SGPR)
+        ep = epoch_of(epoch, sgpr=not (s == EPOCH_VGPR_ROWS and not key.kv_fp8))
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc = fx.SharedAllocator()

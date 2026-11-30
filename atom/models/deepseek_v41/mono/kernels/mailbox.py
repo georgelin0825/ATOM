@@ -247,17 +247,17 @@ assert FULL_EVERY & (FULL_EVERY - 1) == 0 and FULL_EVERY < 1 << (
 
 
 @traced
-def epoch_of(epoch_ptr):
+def epoch_of(epoch_ptr, sgpr=True):
     """The step's epoch, read at a launch's start from the runner's epoch word
     (``epoch_begin.EpochMailboxes``: its begin stores each new epoch there):
     its low 32 bits only (a tag keeps ``EPOCH_MASK`` of them), made wave-uniform
     (``uniform``: an SGPR). The vector load's own result, a 64-bit epoch in two
     VGPRs, and every tag made from it would be held to the launch's last
     hand-off, in VGPRs the largest layer kernels (indexing and compressing)
-    cannot spare."""
-    return uniform(
-        bo.buffer_load(rsrc(fresh_s64(epoch_ptr)), 0, vec_width=1, dtype=T.i32)
-    )
+    cannot spare. ``sgpr`` False keeps the load's own VGPR result, for a build
+    that holds more than its SGPRs with the epoch in one (``layer_post``)."""
+    e = bo.buffer_load(rsrc(fresh_s64(epoch_ptr)), 0, vec_width=1, dtype=T.i32)
+    return uniform(e) if sgpr else e
 
 
 class Mailbox(SharedMailbox):
