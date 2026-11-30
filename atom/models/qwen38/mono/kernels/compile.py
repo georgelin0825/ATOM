@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Compile a launcher without launching, trace its hand-offs, read its resources.
 
 A resident kernel is only safe if every CTA is resident at once: zero scratch

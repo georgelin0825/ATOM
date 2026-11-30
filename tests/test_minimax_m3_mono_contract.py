@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernels' hand-off contract on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``layout.mailbox_regions`` and every whole-wave reduction against

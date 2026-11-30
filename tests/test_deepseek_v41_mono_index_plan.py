@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """I3 (DESIGN_v3 4.9) for the V4.1 mono indexer: for any token bound, every
 mailbox cell a stage polls is one its producer writes this step. The functions
 under test are the ones the kernel calls (``mono/index_plan.py``)."""

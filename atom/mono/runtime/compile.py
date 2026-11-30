@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Building a FlyDSL launcher without launching it, what its binary asks of the
 GPU, and its hand-offs traced while it builds (``plan.check`` holds them to the
 contract)."""
