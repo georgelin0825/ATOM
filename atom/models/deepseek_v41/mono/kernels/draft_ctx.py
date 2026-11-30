@@ -44,7 +44,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     ld_bf8,
     lds_row,
 )
-from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, LINE_BYTES, Dims
 from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, epoch_of, preg, sreg
 from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
 from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
@@ -176,7 +176,8 @@ def scratch_layout(rows: int, tp: int) -> dict[str, tuple[int, int]]:
     """The launch's flags (device scope, zeroed at the step's begin): PF a
     projection task's, HF a row's normed MXFP8 row, WF a wkv task's."""
     p = DraftCtxBuild(rows, tp, 0.0, 0.0)
-    return pair_layout([("pf", p.proj_tasks), ("hf", rows), ("wf", p.wkv_tasks)])
+    flags = [("pf", p.proj_tasks), ("hf", rows), ("wf", p.wkv_tasks)]
+    return pair_layout(flags, align=LINE_BYTES)
 
 
 def scratch_bytes(rows: int, tp: int) -> int:
