@@ -61,14 +61,10 @@ from atom.mono.runtime.step_begin import (
 
 _CURRENT_STREAM = fx.Stream(None)
 
-# this runner's state words past the shared layout: the epoch the last draft pass followed (written by the draft
-# runner's begin), then the last beginning taken (1 full, 0 slim; a test reads it)
+# this runner's state word past the shared layout: the epoch the last draft pass followed (written by the draft
+# runner's begin)
 DRAFTED = STATE_WORDS
-TOOK_FULL = STATE_WORDS + 1
-# the beginnings taken, slim and full (CTA 0 counts them; a test reads them)
-SLIM_COUNT = STATE_WORDS + 2
-FULL_COUNT = STATE_WORDS + 3
-EPOCH_STATE_WORDS = STATE_WORDS + 4
+EPOCH_STATE_WORDS = STATE_WORDS + 1
 
 
 @dataclass(frozen=True)
@@ -122,12 +118,6 @@ def _build(key: EpochBeginBuild):
                 _wait_arrived(state, e)
                 if tid == 0:
                     bo.buffer_store(_words(e), rsrc(state), EPOCH * 2)
-                    bo.buffer_store(_words(fx.Int64(0)), rsrc(state), TOOK_FULL * 2)
-                    bo.buffer_store(
-                        _words(_ld64(rsrc(state), SLIM_COUNT) + 1),
-                        rsrc(state),
-                        SLIM_COUNT * 2,
-                    )
         else:
             # the peer data first, at system scope: in memory before the epoch
             # announces it to a peer (``atom.mono.runtime.step_begin``'s order)
@@ -142,13 +132,6 @@ def _build(key: EpochBeginBuild):
             if (bid == 0) & (tid < 64):
                 _wait_arrived(state, e)
                 _fence(peers, fence_off, rank, state, e, tp, debug)
-                if tid == 0:
-                    bo.buffer_store(_words(fx.Int64(1)), rsrc(state), TOOK_FULL * 2)
-                    bo.buffer_store(
-                        _words(_ld64(rsrc(state), FULL_COUNT) + 1),
-                        rsrc(state),
-                        FULL_COUNT * 2,
-                    )
             _zero(s0, n0, lane0, stride)
             _zero(s1, n1, lane0, stride)
             _zero(s2, n2, lane0, stride)
