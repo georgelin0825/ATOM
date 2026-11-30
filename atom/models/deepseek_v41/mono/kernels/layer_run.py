@@ -84,7 +84,12 @@ from atom.models.deepseek_v41.mono.kernels.layer_post import (
     publish_x_tok_par,
     seam_dot_norm,
 )
-from atom.models.deepseek_v41.mono.kernels.mailbox import epoch_of, fresh_s32, fresh_s64, sreg
+from atom.models.deepseek_v41.mono.kernels.mailbox import (
+    epoch_of,
+    fresh_s32,
+    fresh_s64,
+    sreg,
+)
 from atom.models.deepseek_v41.mono.kernels.moe import (
     RED_COLS,
     moe_args,
@@ -94,7 +99,17 @@ from atom.models.deepseek_v41.mono.kernels.moe import (
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import route_shape
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.ops import CM_DEV, bf_hi, bf_lo, fresh, kernel_symbol, launcher, rsrc, traced, uniform
+from atom.mono.device.ops import (
+    CM_DEV,
+    bf_hi,
+    bf_lo,
+    fresh,
+    kernel_symbol,
+    launcher,
+    rsrc,
+    traced,
+    uniform,
+)
 from atom.mono.plan.execution import WAVES
 from atom.mono.device.stamps import stamp_begin
 from atom.mono.plan.build_key import key_tuple
@@ -103,7 +118,9 @@ from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
 
 _CURRENT_STREAM = fx.Stream(None)
-ABI = KernelAbi(("ltab", "nlay", 'scratch', 'numa_word', 'sym', 'peers', 'rank', 'epoch'))
+ABI = KernelAbi(
+    ("ltab", "nlay", "scratch", "numa_word", "sym", "peers", "rank", "epoch")
+)
 assert RED_COLS == k1.COLS
 # a layer's table row: every ``layer.ABI`` argument, int64 each
 RUN_ARGS = len(kl.ABI.names)
@@ -162,7 +179,9 @@ def run_scratch_layouts(rkey: RunBuild):
 
 
 def run_scratch_bytes(rkey: RunBuild) -> int:
-    return max(o + n for layout in run_scratch_layouts(rkey) for o, n in layout.values())
+    return max(
+        o + n for layout in run_scratch_layouts(rkey) for o, n in layout.values()
+    )
 
 
 def _rsrc_v4(addr, nbytes):
@@ -182,10 +201,14 @@ def _s_load(rsrc, byte_off, words):
     pol = fx.Int32(0).ir_value()
     if words == 1:
         return fx.Int32(
-            llvm.call_intrinsic(T.i32, "llvm.amdgcn.s.buffer.load.i32", [rsrc, off, pol], [], [])
+            llvm.call_intrinsic(
+                T.i32, "llvm.amdgcn.s.buffer.load.i32", [rsrc, off, pol], [], []
+            )
         )
     v2 = ir.VectorType.get([2], T.i32)
-    w = llvm.call_intrinsic(v2, "llvm.amdgcn.s.buffer.load.v2i32", [rsrc, off, pol], [], [])
+    w = llvm.call_intrinsic(
+        v2, "llvm.amdgcn.s.buffer.load.v2i32", [rsrc, off, pol], [], []
+    )
     return fx.Int64(llvm.bitcast(T.i64, w))
 
 
@@ -215,7 +238,9 @@ def _rqw_loads(tid, w, ws, task):
         for k in range_constexpr(16 * HIDDEN // (64 * 128))
     ]
     rs = rsrc(ws + fx.Int64(task // 2) * (HIDDEN // 32), HIDDEN // 32)
-    vals.append(fx.Int32(bo.buffer_load(rs, lane % (HIDDEN // 128), vec_width=1, dtype=T.i32)))
+    vals.append(
+        fx.Int32(bo.buffer_load(rs, lane % (HIDDEN // 128), vec_width=1, dtype=T.i32))
+    )
     llvm.inline_asm(
         None, [v.ir_value() for v in vals],
         "; rqw l2 " + " ".join(f"${i}" for i in range(len(vals))),
@@ -427,9 +452,9 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     # the seam A slice unit's first loads before any peer table's
     # (their readfirstlanes waited on them, the slice's loads after:
     # a cold round trip in series on every slice's path)
-    assert pre.shard and pre.slice_x8 and pre.fold and pre.tp == 8, (
-        "the run kernel: TP8 sharded slice_x8 folding builds only"
-    )
+    assert (
+        pre.shard and pre.slice_x8 and pre.fold and pre.tp == 8
+    ), "the run kernel: TP8 sharded slice_x8 folding builds only"
     # (run) the reduce -> next iteration's seam A hand-off: PND, this rank's
     # MoE output columns as tagged bf16 pairs at the previous iteration's
     # MoE tag; the run's first iteration takes pend from memory (``k1_pend``,
@@ -512,9 +537,12 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     rqw_task = first_task(bid, k1.GATE0)
     cb["reduce_side"] = lambda: _rqw_site(
         tid,
-        (it + 1 < nlay) & (rqw_task < k1.Q_TASKS)
+        (it + 1 < nlay)
+        & (rqw_task < k1.Q_TASKS)
         & ((bid - rot + BLOCKS) % BLOCKS < k1.SLICES // pre.tp),
-        nxt_row, rqw_task, scratch,
+        nxt_row,
+        rqw_task,
+        scratch,
     )
     # the MoE output reduce-scattered too: the next seam A folds this
     # rank's columns only
@@ -524,9 +552,9 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
         # the other ranks' normed rows gathered for the MoE
         cb["tok_par"] = True
         cb["gather_x"] = lambda t: gather_x(cb, t)
-        after_norm = lambda t: publish_x_tok_par(ca, cb, t)
+        after_norm = lambda t: publish_x_tok_par(ca, cb, t)  # noqa: E731
     else:
-        after_norm = lambda t: publish_x(ca, cb, t)
+        after_norm = lambda t: publish_x(ca, cb, t)  # noqa: E731
     if const_expr(rs.router_reads_seam):
         cb["dot_norm"] = seam_dot_norm(ca)
     stamp_begin(timeline, tls, tid, TL_POINTS)
@@ -589,7 +617,9 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
 # the run's loop: no LICM (a value hoisted out of it is live through the
 # whole body -- the lane math LICM moved there took 256 VGPRs and scratch),
 # no unrolling
-_LOOP_ANNOTATION = "#llvm.loop_annotation<unroll = <disable = true>, licm = <disable = true>>"
+_LOOP_ANNOTATION = (
+    "#llvm.loop_annotation<unroll = <disable = true>, licm = <disable = true>>"
+)
 # thread / CTA ids and the launch-invariant tail through a side-effecting move
 # at each iteration's top: nothing derived from them leaves the loop
 # (MachineLICM / codegen hoisting past the annotation: 256 VGPRs, scratch).
@@ -598,7 +628,9 @@ _LOOP_ANNOTATION = "#llvm.loop_annotation<unroll = <disable = true>, licm = <dis
 
 
 def _volatile(v, wide):
-    ty, cls, op = (T.i64, fx.Int64, "s_mov_b64") if wide else (T.i32, fx.Int32, "s_mov_b32")
+    ty, cls, op = (
+        (T.i64, fx.Int64, "s_mov_b64") if wide else (T.i32, fx.Int32, "s_mov_b32")
+    )
     return cls(
         llvm.inline_asm(
             ty, [cls(v).ir_value()], f"{op} $0, $1 ; run iter", "=s,s",
@@ -680,9 +712,21 @@ def build_layer_run(rkey: RunBuild):
     pnd_off = layout_1["pnd"][0]
     own = k1.SLICES // pre.tp
     ranks = rs.dims.ranks
-    C = dict(key=key, pre=pre, post=post, s=s, timeline=timeline, key_a=key_a, key_b=key_b, rs=rs,
-             layout_1=layout_1, layout=layout, layout_a=layout_a, layout_b=layout_b,
-             comp=comp)
+    C = dict(
+        key=key,
+        pre=pre,
+        post=post,
+        s=s,
+        timeline=timeline,
+        key_a=key_a,
+        key_b=key_b,
+        rs=rs,
+        layout_1=layout_1,
+        layout=layout,
+        layout_a=layout_a,
+        layout_b=layout_b,
+        comp=comp,
+    )
 
     @fx.struct
     class Stamps:

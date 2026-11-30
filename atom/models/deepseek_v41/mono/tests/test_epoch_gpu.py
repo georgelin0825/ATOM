@@ -7,6 +7,8 @@ device decision (slim only after a draft pass's record, full on the period and w
 runner's record into the target's state). The begin runs at TP 1 over a fake one-rank peer buffer.
 """
 
+# ruff: noqa: E402  (the GPU-only imports follow the module-level skips)
+
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace

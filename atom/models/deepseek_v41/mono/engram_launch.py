@@ -15,7 +15,6 @@ from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN
 from atom.mono.runtime.uncached import uncached_bytes
 
-
 # the FP8 linear attributes that decide the weight's stored layout: the
 # Engram projection must keep the one K1's ``wqkv_a`` (which the mono GEMV
 # reads) keeps
@@ -127,7 +126,14 @@ class MonoEngram:
         }  # fmt: skip
 
     def launch(
-        self, launcher, layer_id, state, metadata, peer_args, t0=0, joined=False,
+        self,
+        launcher,
+        layer_id,
+        state,
+        metadata,
+        peer_args,
+        t0=0,
+        joined=False,
         hosted=False,
     ) -> bool:
         """``state`` (owing its post) through the layer's gate into ``out``,

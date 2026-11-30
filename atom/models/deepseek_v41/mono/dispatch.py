@@ -143,10 +143,9 @@ class MonoDecodeModel(nn.Module):
         the decision ``forward`` takes, which the step's head and the draft's
         context write take again after it (a replayed graph does not call
         ``forward``)."""
-        return (
-            step_supported(rows, embeds, self._dp_ranks, self._rows_cap)
-            and self._mono.ready(rows)
-        )
+        return step_supported(
+            rows, embeds, self._dp_ranks, self._rows_cap
+        ) and self._mono.ready(rows)
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         if self.serves_step(input_ids.numel(), inputs_embeds is not None):

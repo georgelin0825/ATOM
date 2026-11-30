@@ -276,12 +276,17 @@ def split_projection(key) -> bool:
     were slower (its outputs, so the new index keys, later)."""
     comp = key.compress
     return (
-        comp is not None and comp.ratio == 1 and not key.q_apart
-        and key.pre.tp == 8 and comp.proj_ctas == 2 * cp.HOST_SPAN
+        comp is not None
+        and comp.ratio == 1
+        and not key.q_apart
+        and key.pre.tp == 8
+        and comp.proj_ctas == 2 * cp.HOST_SPAN
     )
 
 
-def compress_context(comp, c1, cargs, lds, mb, normed, kvrow, tid, bid, s, proj0=0, hosts=None):
+def compress_context(
+    comp, c1, cargs, lds, mb, normed, kvrow, tid, bid, s, proj0=0, hosts=None
+):
     """The compressor's context (``build_compress``'s) inside the layer kernel:
     its input K1's ``normed`` (awaited by the rows' x8f, read at device scope),
     its regions K1's layout's; its hand-off to K2a this step's new entries in
@@ -354,7 +359,12 @@ def engram_host_build(key: LayerBuild):
         return None
     eng = eg.EngramBuild(rows=s, tp=key.pre.tp, eps=0.0, split=True, mode=1, ctas=idle)
     # its LDS from K2b's: red, tab, pair, stage (free in this window)
-    moe_words = 2 * WAVES * 64 * 4 + rs.tab_words + 16 * s + sum(stage_lds(s, rs)["words"].values())
+    moe_words = (
+        2 * WAVES * 64 * 4
+        + rs.tab_words
+        + 16 * s
+        + sum(stage_lds(s, rs)["words"].values())
+    )
     assert eng.lds_words <= moe_words, (eng.lds_words, moe_words)
     return eng
 
@@ -367,7 +377,18 @@ def _engram_hosted(eng, s, rs, mbid, tid, moe_lds, rank, emb, w, ws, parts):
     for lo, hi in engram_busy(s, rs):
         on = on & ((mbid < lo) | (mbid >= hi))
         q = q - (mbid >= hi).select(fx.Int32(hi - lo), fx.Int32(0))
-    _engram_hosted_run(eng, on, q, tid, fx.recast_iter(fx.Int32, moe_lds.red.ptr), rank, emb, w, ws, parts)
+    _engram_hosted_run(
+        eng,
+        on,
+        q,
+        tid,
+        fx.recast_iter(fx.Int32, moe_lds.red.ptr),
+        rank,
+        emb,
+        w,
+        ws,
+        parts,
+    )
 
 
 @traced

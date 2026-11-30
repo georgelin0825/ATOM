@@ -125,7 +125,9 @@ def indexer_regions(
         # a level's lists: tagged pairs; a compressing launch's (``plain``): plain words, then a flag a list
         # (``index_score._put_list``, e2tg: only where the launch compresses)
         regions += [
-            RegionDecl(f"i{kind}{lv}f" if plain else f"i{kind}{lv}", S, f"k2a.i{kind}{lv}")
+            RegionDecl(
+                f"i{kind}{lv}f" if plain else f"i{kind}{lv}", S, f"k2a.i{kind}{lv}"
+            )
             for lv in range(ip.region_levels(kind, bound_max))
         ]
     return regions

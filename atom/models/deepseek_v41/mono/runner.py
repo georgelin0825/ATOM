@@ -213,7 +213,9 @@ def _filled_apart(vals, device: int):
             stream = torch.cuda.Stream()
             with torch.cuda.stream(stream):
                 host = torch.tensor(vals, dtype=torch.int64).pin_memory()
-                dev = torch.empty(len(vals), dtype=torch.int64, device=torch.device("cuda", device))
+                dev = torch.empty(
+                    len(vals), dtype=torch.int64, device=torch.device("cuda", device)
+                )
                 dev.copy_(host, non_blocking=True)
             stream.synchronize()
             out["got"] = (host, dev)
@@ -643,9 +645,7 @@ class V41MonoDecodeRunner:
         layers = {k: f for k, f in built.layers.items() if f not in rest}
         if len(built.layers) - len(layers) != len(rest):
             return None
-        return replace(
-            built, layers=layers, runs=runs, layer_post=post, post_key=key
-        )
+        return replace(built, layers=layers, runs=runs, layer_post=post, post_key=key)
 
     def _layer_blocks(self) -> list:
         """(spec, block) of every layer this runner runs, in order (the
@@ -1132,7 +1132,10 @@ class V41MonoDecodeRunner:
             # compressing build's past a plain one's
             *(kl.scratch_bytes(b) for b in self._fused_builds(s, numa=False).values()),
             # (run kernel) a run build's PND past them
-            *(lr.run_scratch_bytes(b) for b in self._run_builds(s, numa=False).values()),
+            *(
+                lr.run_scratch_bytes(b)
+                for b in self._run_builds(s, numa=False).values()
+            ),
         )
 
     def _zero_extents(self, s: int):
@@ -1174,7 +1177,10 @@ class V41MonoDecodeRunner:
         # the step's epoch word right before the queue words (``epoch_begin``
         # stores each new epoch there; every launch reads it, ``epoch`` arg)
         eb = EPOCH_WORD_BYTES
-        page = lambda n: -(-n // NUMA_PAGE) * NUMA_PAGE
+
+        def page(n):
+            return -(-n // NUMA_PAGE) * NUMA_PAGE
+
         start = page(nbytes)
         self.numa_start = start
         self._plain_only = frozenset()
@@ -1188,7 +1194,9 @@ class V41MonoDecodeRunner:
         # MAX_ROWS keep the area every TP size had (TP4's 8 pages: no run
         # kernel there), so a configuration with no wider width places
         # everything exactly as before
-        extent = {w: numa_table(self._numa_layouts(w), start)[1] - start for w in widths}
+        extent = {
+            w: numa_table(self._numa_layouts(w), start)[1] - start for w in widths
+        }
         self._plain_only = frozenset(
             w
             for w in widths
@@ -1229,7 +1237,9 @@ class V41MonoDecodeRunner:
         finally:
             staging.stream = side
 
-    def _forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
         model = self.model
         metadata = get_forward_context().attn_metadata
         cache, step = metadata.cache, metadata.step
@@ -1290,8 +1300,10 @@ class V41MonoDecodeRunner:
                 )
             # this layer leaves its columns only, as every one past it
             sharded = shards
-            if fuses and i in runs and self._layer_run(
-                items[i : i + runs[i]], state, cache, step
+            if (
+                fuses
+                and i in runs
+                and self._layer_run(items[i : i + runs[i]], state, cache, step)
             ):
                 pre, post, comb = self.gates_ffn
                 state = SinglePassHCState(self.res_ffn, pre, self.ffn_out, post, comb)
@@ -1326,7 +1338,13 @@ class V41MonoDecodeRunner:
                 )
             if block.attn.indexer is not None:
                 if self.compressor is None or not self.compressor.launch(
-                    self.build.compress, rows, spec, cache, step, rope, self.normed,
+                    self.build.compress,
+                    rows,
+                    spec,
+                    cache,
+                    step,
+                    rope,
+                    self.normed,
                     self.epoch_word.data_ptr(),
                 ):
                     block.attn._compress_batch(self.normed, cache, step, rope)
@@ -1588,7 +1606,9 @@ class V41MonoDecodeRunner:
         tail = self._tail_args()
         _run_compiled(
             self.build.runs[key],
-            *lr.ABI.pack({"ltab": p(tab), "nlay": n, **{t: tail[t] for t in lr.ABI.names[2:]}}),
+            *lr.ABI.pack(
+                {"ltab": p(tab), "nlay": n, **{t: tail[t] for t in lr.ABI.names[2:]}}
+            ),
             torch.cuda.current_stream(),
         )
         return True
@@ -1618,10 +1638,15 @@ class V41MonoDecodeRunner:
         last[span] = vals
         if got is None:
             if capturing:
-                got = tabs[vals] = [*_filled_apart(vals, torch.cuda.current_device()), True]
+                got = tabs[vals] = [
+                    *_filled_apart(vals, torch.cuda.current_device()),
+                    True,
+                ]
             else:
                 host = torch.tensor(vals, dtype=torch.int64).pin_memory()
-                dev = torch.empty_like(host, device=torch.device("cuda", torch.cuda.current_device()))
+                dev = torch.empty_like(
+                    host, device=torch.device("cuda", torch.cuda.current_device())
+                )
                 dev.copy_(host, non_blocking=True)
                 got = tabs[vals] = [host, dev, False]
         got[2] = got[2] or capturing

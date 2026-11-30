@@ -462,7 +462,9 @@ def _select_sel(
                 region, more = listed
                 if more:
                     if const_expr(plain):
-                        _put_list(region, ((t * slots + j) * k + place) * 2, bits, ident)
+                        _put_list(
+                            region, ((t * slots + j) * k + place) * 2, bits, ident
+                        )
                     else:
                         c["put_words"](
                             region, ((t * slots + j) * k + place) * 2, [bits, ident]
@@ -514,10 +516,14 @@ def _select_blk(
         else:
             bits = won.select(key_bits(u), fx.Float32(NEG).bitcast(fx.Int32))
             if const_expr(plain):
-                _put_list(c[f"i{kind}{level}"], ((t * slots + j) * k + place) * 2, bits, ident)
+                _put_list(
+                    c[f"i{kind}{level}"], ((t * slots + j) * k + place) * 2, bits, ident
+                )
             else:
                 c["put_words"](
-                    c[f"i{kind}{level}"], ((t * slots + j) * k + place) * 2, [bits, ident]
+                    c[f"i{kind}{level}"],
+                    ((t * slots + j) * k + place) * 2,
+                    [bits, ident],
                 )
     gpu.barrier()
     if const_expr(to_final is not True and plain):

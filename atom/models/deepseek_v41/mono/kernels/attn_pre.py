@@ -569,7 +569,10 @@ def _ld_live(ptr, nbytes, i, live, dtype, oob, cm=0):
     (``cm``: its cache policy; 0 the default)."""
     if cm:
         return bo.buffer_load(
-            rsrc(ptr, nbytes), live.select(i, fx.Int32(oob)), vec_width=1, dtype=dtype,
+            rsrc(ptr, nbytes),
+            live.select(i, fx.Int32(oob)),
+            vec_width=1,
+            dtype=dtype,
             cache_modifier=cm,
         )
     return bo.buffer_load(
@@ -2649,8 +2652,12 @@ def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers, base
         # (run kernel) the caller's peer bases where it has them: one
         # table load a launch (every iteration of a run reuses them)
         shard_seam(
-            c, peer, peer_bases(peers, key.tp) if bases is None else bases, sym,
-            key.tp, "pmixg",
+            c,
+            peer,
+            peer_bases(peers, key.tp) if bases is None else bases,
+            sym,
+            key.tp,
+            "pmixg",
         )
         if const_expr(key.slice_x8):
             c["slice_x8"] = True

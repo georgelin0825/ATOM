@@ -219,7 +219,10 @@ def _ld_step(addr, words, align):
     ty = {1: i32, 2: ir.IntegerType.get_signless(64)}[words]
     ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr)))
     v = llvm.LoadOp(
-        ty, ptr.result, alignment=align, ordering=llvm.AtomicOrdering.monotonic,
+        ty,
+        ptr.result,
+        alignment=align,
+        ordering=llvm.AtomicOrdering.monotonic,
         syncscope="agent",
     ).result
     if words == 2:
@@ -574,7 +577,9 @@ def _ld_row4(c, pool, row, col):
     a BF16 row's 16 B, or an FP8 row's 8 B (their scale: ``_ld_codes``)."""
     if const_expr(_step_cm(c)):
         if const_expr(not c["kv_fp8"]):
-            return fx.Vector(_ld_step(_key_base(c, pool, row, ROW_BYTES) + fx.Int64(col * 2), 4, 16))
+            return fx.Vector(
+                _ld_step(_key_base(c, pool, row, ROW_BYTES) + fx.Int64(col * 2), 4, 16)
+            )
         return fx.Vector(_ld_step(_plane_ptr(c, row) + fx.Int64(col), 2, 8))
     if const_expr(not c["kv_fp8"]):
         ptr = fx.inttoptr(
@@ -593,7 +598,9 @@ def _ld_codes(c, row, dc):
     """FP8 row ``row``'s E8M0 codes of column groups 4 (dc // 4) .. + 4, a byte
     each in one word: a PV task's consecutive groups take one load a row."""
     if const_expr(_step_cm(c)):
-        return fx.Int32(_ld_step(_plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4), 1, 4))
+        return fx.Int32(
+            _ld_step(_plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4), 1, 4)
+        )
     ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
         _plane_ptr(c, row, scale=True) + fx.Int64(dc // 4 * 4),
