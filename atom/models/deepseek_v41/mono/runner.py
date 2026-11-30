@@ -216,6 +216,29 @@ def _filled_apart(vals, device: int):
     return out["got"]
 
 
+def _staging_in_line(metadata):
+    """The step's Engram staging to run on the step's own stream (its lookup
+    in line), None to keep its side stream. The forward joins the side stream
+    before its first layer (the all-gather spins on CUs: beside a kernel that
+    needs every CU resident it deadlocks), so the side stream overlaps
+    nothing, while its fork and join, captured, are 2-parent graph nodes a
+    replay pays as idle before each. In line,
+    the fork, the join and the ``done`` records are same-stream no-ops. Not
+    where the step was staged outside the forward (the plugin's metadata
+    builder) or where taking a layer's rows gathers on the main stream itself
+    (``fallback_done``)."""
+    rows = getattr(metadata, "engram_embeddings", None)
+    staging = getattr(rows, "staging", None)
+    if (
+        staging is None
+        or getattr(metadata, "staged_outside_forward", False)
+        or staging.fallback_done
+        or not isinstance(getattr(staging, "stream", None), torch.cuda.Stream)
+    ):
+        return None
+    return staging
+
+
 class V41MonoDecodeRunner:
     """Binds every rank's weights and buffers, or none: a rank that cannot is a
     refusal every rank agrees on (``group_agree``) before anything collective.
@@ -701,7 +724,9 @@ class V41MonoDecodeRunner:
         if not pre.feeds_index:
             post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
         if not ratio:
-            return kl.LayerBuild(pre=pre, post=post)
+            return kl.LayerBuild(
+                pre=pre, post=post, engram_host=self._hosts_engram(s, pre)
+            )
         eps, k_eps = self.compressor.eps[ratio]
         return kl.LayerBuild(
             pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
@@ -902,7 +927,7 @@ class V41MonoDecodeRunner:
         if build.head is not None:
             kernels.append((build.head, lk.ABI))
         if build.engram is not None:
-            kernels.append((build.engram, eg.ABI))
+            kernels += [(launcher, eg.ABI) for launcher in build.engram.values()]
         if build.ctx is not None:
             kernels.append((build.ctx, dc.ABI))
         if build.layer_post is not None:
@@ -1131,6 +1156,18 @@ class V41MonoDecodeRunner:
         self.numa_word = scratch_word(self.scratch[start:], area, "V4.1 mono")
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """``_forward``, the Engram staging (if any) on the step's own stream
+        meanwhile (``_staging_in_line``)."""
+        staging = _staging_in_line(get_forward_context().attn_metadata)
+        if staging is None:
+            return self._forward(input_ids, positions)
+        side, staging.stream = staging.stream, torch.cuda.current_stream()
+        try:
+            return self._forward(input_ids, positions)
+        finally:
+            staging.stream = side
+
+    def _forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         model = self.model
         metadata = get_forward_context().attn_metadata
         cache, step = metadata.cache, metadata.step
@@ -1147,8 +1184,12 @@ class V41MonoDecodeRunner:
         # rank joins it: beside a kernel that needs every CU resident it
         # deadlocks, so it ends before the first one
         rows_staged = metadata.engram_embeddings
-        if getattr(rows_staged, "stage", None) is not None:
+        engram_joined = getattr(rows_staged, "stage", None) is not None
+        if engram_joined:
             rows_staged.join()
+        # the Engram layers a host layer projected this step
+        self._engram_hosted = set()
+        self._engram_joined = engram_joined
         write_step_meta(
             step,
             cache.geometry,
@@ -1180,7 +1221,9 @@ class V41MonoDecodeRunner:
             rope = model.global_rope if spec.ratio else model.window_rope
             fuses = self._fuses(rows, spec, key, block)
             if block.engram is not None:
-                state = self._engram(rows, spec, block, state, metadata, sharded)
+                state = self._engram(
+                    rows, spec, block, state, metadata, sharded, engram_joined
+                )
             # this layer leaves its columns only, as every one past it
             sharded = shards
             if fuses and i in runs and self._layer_run(
@@ -1258,6 +1301,47 @@ class V41MonoDecodeRunner:
             timeline.step_done(rows)
         return hidden.squeeze(0)
 
+    def _engram_host_of(self) -> dict:
+        """host layer id -> the Engram layer whose projection it hosts:
+        layer 0 (its own launch, ``embed_in``) the first's; the first Engram
+        layer (its own launch: it takes a settled residual) the second's."""
+        if self.engram is None:
+            return {}
+        ids = sorted(self.engram.blocks)
+        out = {0: ids[0]} if ids and ids[0] > 0 else {}
+        if len(ids) > 1:
+            out[ids[0]] = ids[1]
+        return out
+
+    def _hosts_engram(self, s: int, pre) -> bool:
+        """Whether the layer build over K1 key ``pre`` at s rows hosts an
+        Engram projection: layer 0's (``embed_in``) and the first Engram
+        layer's (no fold, no index), on a sharded step the Engram launch
+        serves."""
+        how = None if self.engram is None else self._engram_rows(s)
+        if how is None or not how[0] or not self._engram_host_of():
+            return False
+        return pre.embed_in or (not pre.fold and not pre.feeds_index)
+
+    def _engram_host_args(self, layer_id, key) -> dict:
+        """A host layer's compressor-slot arguments for its Engram
+        projection, recorded in ``_engram_hosted`` (the Engram launch then
+        runs its gate alone); {} where it hosts none this step."""
+        target = self._engram_host_of().get(layer_id)
+        if target is None or not self._hosts_engram(key.tokens, key):
+            return {}
+        if kl.engram_host_build(self._layer_build(key.tokens, key)) is None:
+            return {}
+        how = self._engram_rows(key.tokens)
+        got = self.engram.host_args(
+            target, get_forward_context().attn_metadata, t0=how[1],
+            joined=getattr(self, "_engram_joined", False),
+        )  # fmt: skip
+        if got is None:
+            return {}
+        self.__dict__.setdefault("_engram_hosted", set()).add(target)
+        return got
+
     def _engram_rows(self, s: int):
         """(split, first row, rows) of an s-row step's Engram launch: a
         sharded step's every row on the rank's columns; a token-parallel
@@ -1276,14 +1360,16 @@ class V41MonoDecodeRunner:
         split, _, n = rows
         return self.engram.build(n, split)
 
-    def _engram(self, rows, spec, block, state, metadata, sharded):
+    def _engram(self, rows, spec, block, state, metadata, sharded, joined=False):
         """An Engram layer's gated residual (settled, owing nothing): one launch
         (``engram_launch``) where built, else the original on every column
-        (gathered first where sharded)."""
+        (gathered first where sharded). ``joined``: the step's stream already
+        waited on the Engram staging's (``forward``)."""
         how = None if self.engram is None else self._engram_rows(rows)
         if how is not None and self.engram.launch(
             self.build.engram, spec.layer_id, state, metadata,
-            self.peers.kernel_args(), t0=how[1],
+            self.peers.kernel_args(), t0=how[1], joined=joined,
+            hosted=spec.layer_id in getattr(self, "_engram_hosted", ()),
         ):  # fmt: skip
             return SinglePassHCState(self.engram.gated(rows), state.pre_mix)
         if sharded:
@@ -1508,6 +1594,8 @@ class V41MonoDecodeRunner:
             cargs = self.compressor.layer_args(key.tokens, spec, cache, step, rope)
             if cargs is None:
                 return None
+        else:
+            cargs.update(self._engram_host_args(layer_id, key))
         own, residual, gates = self._front_args(
             layer_id, key, weights, state, cache, step, rope
         )
