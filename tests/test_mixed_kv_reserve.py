@@ -286,6 +286,73 @@ def test_prefill_capture_preserves_primed_mixed_cache(
     assert events == (["token", "request"] if mixed else ["token", "request", "empty"])
 
 
+@pytest.mark.parametrize("previous_sizes", [[0], [1, 2, 4]])
+def test_capture_priming_does_not_replay_released_decode_buckets(
+    monkeypatch, runner_module, previous_sizes
+):
+    from atom.distributed import indexer_cp
+
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.device = "cpu"
+    runner.config = SimpleNamespace(
+        capture_sizes=[1, 2, 4],
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        enable_mixed_prefill_decode=True,
+        enable_tbo_decode=False,
+    )
+    # A fresh startup has [0]; sleep/wake leaves the old ladder behind even
+    # though the recordings were released. Exercise the real capture entry.
+    runner.capture_sizes_np = np.asarray(previous_sizes, dtype=np.int32)
+    runner.forward_vars = {}
+    runner._tr_hybrid_active = lambda: False
+    runner.start_capture_profiler = lambda: None
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
+
+    def all_gather(outputs, local, group):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
+    batch = SimpleNamespace(
+        total_seqs_num=4,
+        total_tokens_num=4,
+        total_tokens_num_prefill=0,
+        total_tokens_num_decode=4,
+        has_prefill=False,
+        final_prefill_requests=lambda: 0,
+    )
+
+    class Primed(Exception):
+        pass
+
+    def prime():
+        mode = runner_module.ForwardMode.decide(
+            batch=batch,
+            dp_size=2,
+            dp_group=None,
+            enforce_eager=False,
+            step_needs_eager=False,
+            capture_sizes=runner.capture_sizes_np,
+            is_block_drafter=False,
+            tbo_on=False,
+            local_tbo=(False, False, 0, 0),
+            max_seqlen_q=1,
+            running_tokens_per_dp_rank=np.zeros(2, dtype=np.int32),
+        )
+        if mode.use_cudagraph:
+            # Reproduce the missing-key failure from the actual empty store.
+            runner.req_graph.replay(
+                key=runner_module.request_bucket(mode.running_bs, 1)
+            )
+        assert not mode.use_cudagraph and mode.running_bs == 4
+        raise Primed
+
+    runner.warmup_mixed_cache = prime
+    with pytest.raises(Primed):
+        runner.capture_cudagraph()
+
+
 @pytest.mark.parametrize(
     "budget,max_seqs,width,max_len",
     [

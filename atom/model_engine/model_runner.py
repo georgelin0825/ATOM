@@ -4648,6 +4648,9 @@ class ModelRunner:
         # replays it (`ForwardMode.decide`). Token graphs have no such
         # recording: under TR_HYBRID a split decode runs eagerly.
         self.req_graph = ReqGraph()
+        # Sleep/wake can leave the previous ladder behind. This empty store
+        # cannot replay it; publish the new ladder only after recording.
+        self.capture_sizes_np = np.asarray([0], dtype=np.int32)
         self.tbo_decode_graphs = self.config.enable_tbo_decode and not tr_hybrid
         if self.config.enable_tbo_decode and tr_hybrid and self.rank == 0:
             logger.warning(
