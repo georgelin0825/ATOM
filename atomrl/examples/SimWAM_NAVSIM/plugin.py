@@ -164,17 +164,6 @@ def install_lean_lumen_attention() -> None:
     stats = {"lean": 0, "mismatch": 0, "max_diff": 0.0}
     inner = {"sdpa": None, "ones": {}, "zeros": {}}
 
-    def mask_flag(cond, action_len):
-        key = f"_lean_attn_all_true_{action_len}"
-        flag = cond.get(key)
-        if flag is None:
-            vs = int(cond["video_seq_len"])
-            flag = bool(
-                cond["attention_mask"][vs : vs + action_len, : vs + action_len].all()
-            ) and bool(cond["context_mask"].all())
-            cond[key] = flag
-        return flag
-
     def triton(q, k, v, bias, one):
         return attention_triton_forward_impl(
             q,
@@ -280,7 +269,7 @@ def install_lean_lumen_attention() -> None:
                 self, latents_action, timestep_action, cond, use_ref=use_ref
             )
         previous = _LEAN_ATTN["on"]
-        _LEAN_ATTN["on"] = mask_flag(cond, int(latents_action.shape[1]))
+        _LEAN_ATTN["on"] = _masks_all_true(cond, int(latents_action.shape[1]))
         try:
             return velocity(
                 self, latents_action, timestep_action, cond, use_ref=use_ref
@@ -294,7 +283,7 @@ def install_lean_lumen_attention() -> None:
     ActionGRPOMixin.configure_grpo = configure_grpo
     ActionGRPOMixin.action_velocity = action_velocity
     _LEAN_ATTN["flag"] = lambda cond, action_len: (
-        mask_flag(cond, action_len) if inner["sdpa"] is not None else None
+        _masks_all_true(cond, action_len) if inner["sdpa"] is not None else None
     )
 
 
@@ -302,14 +291,18 @@ def install_lean_lumen_attention() -> None:
 _DROP = {}
 
 
-def _masks_all_true(cond) -> bool:
-    flag = cond.get("_masks_all_true")
+def _masks_all_true(cond, action_len=None) -> bool:
+    """Whether the action rows of the MoT mask and the context mask are all True (cached on ``cond``)."""
+    horizon = int(cond["action_horizon"])
+    al = horizon if action_len is None else int(action_len)
+    key = "_masks_all_true" if al == horizon else f"_masks_all_true_{al}"
+    flag = cond.get(key)
     if flag is None:
-        vs, al = int(cond["video_seq_len"]), int(cond["action_horizon"])
+        vs = int(cond["video_seq_len"])
         flag = bool(cond["attention_mask"][vs : vs + al, : vs + al].all()) and bool(
             cond["context_mask"].all()
         )
-        cond["_masks_all_true"] = flag
+        cond[key] = flag
     return flag
 
 

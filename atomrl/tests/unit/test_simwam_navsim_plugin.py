@@ -52,7 +52,6 @@ def test_defaults():
         assert out["simwam"][key] == "1", key
     assert out["simwam"]["lora_seed"] == "42"
     assert out["simwam"]["xattn_grouped"] == "nograd"
-    assert set(out["source"].values()) == {"default"}
 
 
 def test_bitexact_config_changes_only_the_not_bitexact_switches():
@@ -72,8 +71,7 @@ def test_environment_overrides():
     )
     assert out["simwam"]["cuda_graph"] == "0"
     assert out["simwam"]["xattn_kv"] == "on"
-    assert out["source"]["cuda_graph"] == "env"
-    assert out["source"]["aiter_rmsnorm"] == "config"
+    assert out["simwam"]["aiter_rmsnorm"] == "0"
 
 
 def test_lumen_enable_keeps_the_mask_fallback():
@@ -157,3 +155,18 @@ def test_train_graphs_off_installs_nothing(monkeypatch):
 
     # off: returns before importing SimWAM
     assert train_graphs.install_train_graphs() is None
+
+
+def test_masks_all_true_is_cached_per_action_length():
+    mask = torch.ones(6, 6, dtype=torch.bool)
+    mask[4, 5] = False
+    cond = {
+        "video_seq_len": 2,
+        "action_horizon": 4,
+        "attention_mask": mask,
+        "context_mask": torch.ones(1, 3, dtype=torch.bool),
+    }
+    assert not plugin._masks_all_true(cond)
+    assert plugin._masks_all_true(cond, 2)
+    assert plugin._masks_all_true(cond, 4) is cond["_masks_all_true"]
+    assert cond["_masks_all_true_2"] is True

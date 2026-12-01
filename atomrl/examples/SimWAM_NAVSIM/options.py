@@ -67,7 +67,7 @@ def _text(value) -> str:
 def resolve(defaults: dict, overlay: dict, environ) -> dict:
     """Merge ``overlay`` over ``defaults`` (both as read from YAML), then the environment overrides.
 
-    Returns ``{"lumen": [enabled flags], "simwam": {key: lower-case text}, "source": {key: origin}}``.
+    Returns ``{"lumen": [enabled flags], "simwam": {key: lower-case text}}``.
     """
     known = set(defaults["simwam"])
     unknown = set(overlay["simwam"]) - known
@@ -76,15 +76,13 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
         raise ValueError(
             f"unknown switches: simwam {sorted(unknown)}, lumen {sorted(unknown_lumen)}"
         )
-    simwam, source = {}, {}
-    for key, value in defaults["simwam"].items():
-        simwam[key], source[key] = _text(value), "default"
-    for key, value in overlay["simwam"].items():
-        simwam[key], source[key] = _text(value), "config"
+    simwam = {
+        k: _text(v) for k, v in {**defaults["simwam"], **overlay["simwam"]}.items()
+    }
     for key in known:
         env = environ.get(ENV_PREFIX + key.upper())
         if env is not None:
-            simwam[key], source[key] = _text(env), "env"
+            simwam[key] = _text(env)
     lumen = {**defaults["lumen"], **overlay["lumen"]}
     flags = [f for f in LUMEN_FLAGS if lumen.get(f)]
     spec = environ.get("LUMEN_ENABLE")
@@ -92,8 +90,7 @@ def resolve(defaults: dict, overlay: dict, environ) -> dict:
         listed = [k.strip() for k in spec.split(",") if k.strip().lower() not in _OFF]
         keep = [f for f in flags if f not in LUMEN_PATCHES and f not in listed]
         flags = listed + keep
-        source["lumen"] = "env"
-    return {"lumen": flags, "simwam": simwam, "source": source}
+    return {"lumen": flags, "simwam": simwam}
 
 
 def load(path=None, environ=None) -> dict:
@@ -109,14 +106,12 @@ def load(path=None, environ=None) -> dict:
         overlay = _read(path)
     out = resolve(defaults, overlay, environ)
     _RESOLVED[str(path)] = out
-    changed = {k: v for k, v in out["simwam"].items() if out["source"][k] != "default"}
     logger.info(
-        "SimWAM optimizations from %s: lumen=%s, changed from the defaults: %s",
+        "SimWAM optimizations from %s: lumen=%s, simwam=%s",
         path,
         out["lumen"],
-        changed,
+        out["simwam"],
     )
-    logger.info("SimWAM optimizations, all: %s", out["simwam"])
     return out
 
 

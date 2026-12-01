@@ -12,20 +12,21 @@ defaults:
   gpus_per_node: 4
   log_mode: stdout
   notes: >-
-    Judged by exit code only. The step time and the loss, KL and grad norm per step
-    are in the log; README.md lists the reference numbers.
+    Judged by exit code and by no "[grpo]" step line with gnorm=inf or gnorm=nan
+    (without hf_attn_mask_fallback every step logs gnorm=inf). The step time and the
+    loss, KL and grad norm per step are in the log; README.md lists the reference numbers.
   env:
     WORK: "{data_root}/simwam"
   smoke:
     steps: 60
     timeout_min: 120
     stall_min: 30
-    checks: {metrics: [], last_step: false, forbid: [], weight_sync_buckets: false}
+    checks: {metrics: [], last_step: false, forbid: ["gnorm=inf", "gnorm=nan"], weight_sync_buckets: false}
   full:
     steps: 20000
     timeout_min: 1440
     stall_min: 60
-    checks: {metrics: [], last_step: false, forbid: [], weight_sync_buckets: false}
+    checks: {metrics: [], last_step: false, forbid: ["gnorm=inf", "gnorm=nan"], weight_sync_buckets: false}
 
 examples:
   - id: simwam-navsim-grpo

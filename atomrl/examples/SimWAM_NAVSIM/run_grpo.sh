@@ -9,14 +9,14 @@
 # Usage (container):
 #   WORK=/path/to/work NPROC=4 CUDA_VISIBLE_DEVICES=4,5,6,7 bash run_grpo.sh \
 #     data.train.scene_filter=$WORK/simwam/navtrain_pdm_score_below0p9_complete.yaml
-# Extra Hydra overrides are appended after the config file.
+# Extra Hydra overrides are appended after the ones below. Logs: stdout, plus SimWAM's run
+# directory $SIMWAM_ROOT/runs/grpo/<task>/<RUN_ID> (checkpoints under checkpoints/weights/).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ATOMRL_ROOT="$(cd "$HERE/../.." && pwd)"
 SIMWAM="${SIMWAM_ROOT:-${WORK:?set WORK or SIMWAM_ROOT}/src/SimWAM}"
 NPROC="${NPROC:-4}"
-CONFIG="${CONFIG:-$HERE/configs/simwam_navsim_grpo.yaml}"
 TRAIN_PY="${TRAIN_PY:-$HERE/train_grpo.py}"
 MASTER_PORT="${MASTER_PORT:-29531}"
 
@@ -54,17 +54,15 @@ for required_dir in \
   fi
 done
 
-mapfile -t CFG_OVERRIDES < <(python3 - "$CONFIG" <<'PY'
-import sys
-for raw in open(sys.argv[1], encoding="utf-8"):
-    line = raw.split("#", 1)[0].strip()
-    if not line or ":" not in line:
-        continue
-    key, val = line.split(":", 1)
-    key, val = key.strip(), val.strip().strip("'").strip('"')
-    if key and val and not key.startswith("-"):
-        print(f"{key}={val}")
-PY
+# DiffSynth-Studio/Wan-Series-Converted-Safetensors is gated: use the Wan-AI/Wan2.2-TI2V-5B VAE and
+# T5 checkpoints directly (model.redirect_common_files=false).
+CFG_OVERRIDES=(
+  task=navsim_grpo_action_pdm_384x672_flowgrpo_lora
+  model.redirect_common_files=false
+  num_workers=4
+  max_steps=20000
+  save_every=1000
+  grpo.eval.num_batches=8
 )
 
 TASK_BASENAME="train_grpo"

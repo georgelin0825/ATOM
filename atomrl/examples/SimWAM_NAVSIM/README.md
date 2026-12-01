@@ -34,10 +34,11 @@ SIMWAM_ROOT=$WORK/src/SimWAM NAVSIM_LOG_PATH=... NAVSIM_SENSOR_BLOBS_PATH=... NA
 NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml
 ```
 
-- `configs/simwam_navsim_grpo.yaml` is passed as Hydra overrides (`max_steps=20000`, `save_every=1000`, ...); extra overrides go after the script. Task `navsim_grpo_action_pdm_384x672_flowgrpo_lora`: bf16, LoRA r=16 on q/k/v/o, group size 8, 10 denoising steps of which 3 are stochastic.
+- `run_grpo.sh` passes SimWAM's Hydra overrides (`max_steps=20000`, `save_every=1000`, ...); extra overrides go after the script. Task `navsim_grpo_action_pdm_384x672_flowgrpo_lora`: bf16, LoRA r=16 on q/k/v/o, group size 8, 10 denoising steps of which 3 are stochastic.
 - `run.sh` entries: `simwam-navsim-grpo` (default switches) and `simwam-navsim-grpo-bitexact`.
 - The first run in a fresh container JIT-compiles AITER's `mha_fwd` (about 5 minutes).
-- LoRA-merged checkpoints land in `$SIMWAM_ROOT/runs/grpo/.../<RUN_ID>/checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state.
+- Logs go to stdout: one `[grpo] ep=... step=... loss=... kl=... gnorm=...` line per step; `gnorm=inf` means the mask fallback is missing, and the `run.sh` entries fail on it.
+- The run directory is `$SIMWAM_ROOT/runs/grpo/<task>/<RUN_ID>` (`RUN_ID` defaults to the start time): SimWAM's logs and LoRA-merged checkpoints (`checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state).
 
 ## Switches: `OPT_CONFIG`
 
@@ -127,7 +128,7 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 |---|---|
 | `launch_container.sh`, `setup_env.sh` | Container and pinned packages. |
 | `tools/make_scene_filter.py` | The loadable scene filter. |
-| `run_grpo.sh`, `train_grpo.py`, `configs/simwam_navsim_grpo.yaml` | Training. |
+| `run_grpo.sh`, `train_grpo.py` | Training. |
 | `options.py`, `configs/optimizations*.yaml` | The switches. |
 | `plugin.py` | `enable_lumen` and the training-loop patches. |
 | `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
