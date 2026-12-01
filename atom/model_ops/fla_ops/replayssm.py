@@ -1383,15 +1383,6 @@ def _serial_launch_config(
     V: int,
     max_query_len: int,
     is_kda: bool,
-    *,
-    H: int,
-    K: int,
-    cache_len: int,
-    input_dtypes: tuple[
-        torch.dtype, torch.dtype, torch.dtype, torch.dtype, torch.dtype
-    ],
-    record_dtypes: tuple[torch.dtype, torch.dtype, torch.dtype],
-    state_dtype: torch.dtype,
 ) -> tuple[int, int, int]:
     """(BV, num_warps, num_stages) for `_replayssm_fwd_kernel`.
 
@@ -1402,35 +1393,28 @@ def _serial_launch_config(
 
     Small multi-token verify batches are latency bound instead: at BV=64 the
     grid is only 2 * N * HV single-warp programs. Splitting V into 16-wide
-    slices (8x the programs, 1/4 the state tile each) wins up to N * HV = 768
+    slices (4x the programs, 1/4 the state tile each) wins up to N * HV = 768
     (tests/bench_replayssm_decode.py, gfx950, H=4 HV=16 K=V=128 T=4, cold
     cache, us at BV=64 -> 16): bs1 19.9->9.3, bs6 20.2->12.2, bs16 23.3->19.2,
     bs32 33.3->28.7, bs48 38.5->36.4, bs64 even. T=1 takes the T1_* paths,
     where BV=64 stays best; num_stages is flat either way.
 
-    The small-batch rule is gated to gfx950, the only architecture it was
-    measured on. The gfx1250 ladder below is gated to the one shape it was
-    measured on. The gfx942 rule is limited to its measured single-sequence
-    head shape, verify window, record capacity and dtypes.
+    On a gfx942 80-CU partition, a restored-hot serial graph sweep at K=V=128
+    improved both nonflush and flush intervals through N*HV=384. At 768 the
+    nonflush interval regressed, so gfx942 uses the conservative 384 bound.
+    TP1/4/8, T=2/3, CAP=8/32 and bf16 g/record-g were tested individually;
+    other CU partitions remain unmeasured. T=1 keeps the existing config.
+    The gfx1250 ladder remains gated to its measured shape.
     """
-    if not is_kda and max_query_len > 1 and N * HV <= 768 and get_gfx() == "gfx950":
-        return min(triton.next_power_of_2(V), 16), 1, 3
     if (
         not is_kda
-        and (N, H, HV, K, V, max_query_len, cache_len) == (1, 8, 24, 128, 128, 4, 16)
-        and input_dtypes
-        == (
-            torch.bfloat16,
-            torch.bfloat16,
-            torch.bfloat16,
-            torch.float32,
-            torch.bfloat16,
+        and max_query_len > 1
+        and (
+            (N * HV <= 768 and get_gfx() == "gfx950")
+            or (N * HV <= 384 and get_gfx_runtime() == "gfx942")
         )
-        and record_dtypes == (torch.bfloat16, torch.bfloat16, torch.float32)
-        and state_dtype == torch.float32
-        and get_gfx_runtime() == "gfx942"
     ):
-        return 16, 1, 3
+        return min(triton.next_power_of_2(V), 16), 1, 3
     if (
         not is_kda
         and HV == 48
@@ -1609,12 +1593,6 @@ def replayssm_gated_delta_rule(
         V,
         max_query_len,
         is_kda,
-        H=H,
-        K=K,
-        cache_len=cap,
-        input_dtypes=(q.dtype, k.dtype, v.dtype, g.dtype, beta.dtype),
-        record_dtypes=(buf_k.dtype, buf_u.dtype, buf_g.dtype),
-        state_dtype=ckpt.dtype,
     )
     NV = triton.cdiv(V, BV)
     # Replay tile height: the cursor can reach cap - max_query_len before a

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""ReplaySSM verify launch rules apply only to the shapes they were measured on."""
+"""Selector policy boundaries; these CPU cases do not measure GPU performance."""
 
 import pytest
-import torch
 from aiter_stub import atom_under_stubs
 
 
@@ -17,56 +16,29 @@ def replay(monkeypatch):
         yield module
 
 
-def _bv(
-    replay,
-    monkeypatch,
-    gfx,
-    N,
-    HV,
-    V=128,
-    T=4,
-    is_kda=False,
-    H=8,
-    K=128,
-    cache_len=16,
-    input_dtypes=(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.float32,
-        torch.bfloat16,
-    ),
-    record_dtypes=(torch.bfloat16, torch.bfloat16, torch.float32),
-    state_dtype=torch.float32,
+def _config(
+    replay, monkeypatch, gfx, N, HV, V=128, T=4, is_kda=False, runtime_gfx=None
 ):
     monkeypatch.setattr(replay, "get_gfx", lambda: gfx)
-    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
-    return replay._serial_launch_config(
-        N,
-        HV,
-        V,
-        T,
-        is_kda,
-        H=H,
-        K=K,
-        cache_len=cache_len,
-        input_dtypes=input_dtypes,
-        record_dtypes=record_dtypes,
-        state_dtype=state_dtype,
-    )[0]
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: runtime_gfx or gfx)
+    return replay._serial_launch_config(N, HV, V, T, is_kda)
+
+
+def _bv(*args, **kwargs):
+    return _config(*args, **kwargs)[0]
 
 
 @pytest.mark.parametrize(("N", "bv"), [(1, 16), (4, 16), (8, 64), (16, 32), (128, 32)])
 def test_gfx1250_ladder_on_the_measured_qwen38_shape(replay, monkeypatch, N, bv):
-    assert _bv(replay, monkeypatch, "gfx1250", N, HV=48, H=16) == bv
+    assert _bv(replay, monkeypatch, "gfx1250", N, HV=48) == bv
 
 
 @pytest.mark.parametrize(
     "shape",
     [
-        {"HV": 32},  # another head count
-        {"HV": 48, "V": 64},  # another value width
-        {"HV": 48, "T": 2},  # another verify length
+        {"HV": 32},
+        {"HV": 48, "V": 64},
+        {"HV": 48, "T": 2},
         {"HV": 48, "is_kda": True},
     ],
 )
@@ -78,47 +50,64 @@ def test_gfx1250_unmeasured_shapes_keep_the_large_batch_config(
     )
 
 
-def test_gfx950_small_batch_rule_is_unchanged(replay, monkeypatch):
-    assert _bv(replay, monkeypatch, "gfx950", 1, HV=16, H=4) == 16
-    assert _bv(replay, monkeypatch, "gfx950", 64, HV=16, H=4) == 64
-
-
-def test_gfx942_measured_shape_uses_sixteen_wide_tiles(replay, monkeypatch):
-    assert _bv(replay, monkeypatch, "gfx942", 1, HV=24) == 16
+@pytest.mark.parametrize(
+    ("gfx", "heads", "bv"),
+    [
+        ("gfx942", 383, 16),
+        ("gfx942", 384, 16),
+        ("gfx942", 385, 64),
+        ("gfx942", 768, 64),
+        ("gfx950", 767, 16),
+        ("gfx950", 768, 16),
+        ("gfx950", 769, 64),
+    ],
+)
+def test_small_verify_threshold_is_inclusive(replay, monkeypatch, gfx, heads, bv):
+    assert _config(replay, monkeypatch, gfx, 1, HV=heads) == (bv, 1, 3)
 
 
 @pytest.mark.parametrize(
-    "delta",
+    ("N", "HV", "bv"),
     [
-        {"N": 2},
-        {"H": 4},
-        {"HV": 48},
-        {"K": 64},
-        {"V": 64},
-        {"T": 2},
-        {"is_kda": True},
-        {"cache_len": 32},
-        {"record_dtypes": (torch.float32, torch.bfloat16, torch.float32)},
-        {"record_dtypes": (torch.bfloat16, torch.float32, torch.float32)},
-        {"record_dtypes": (torch.bfloat16, torch.bfloat16, torch.bfloat16)},
-        {"state_dtype": torch.bfloat16},
+        (1, 48, 16),
+        (1, 24, 16),
+        (1, 12, 16),
+        (1, 6, 16),
+        (2, 12, 16),
+        (4, 6, 16),
+        (16, 24, 16),
+        (32, 12, 16),
+        (64, 6, 16),
+        (17, 24, 64),
+        (32, 24, 64),
     ],
 )
-def test_gfx942_unmeasured_shapes_keep_existing_tiles(replay, monkeypatch, delta):
-    args = {"N": 1, "HV": 24, **delta}
-    assert _bv(replay, monkeypatch, "gfx942", **args) == 64
+def test_gfx942_threshold_uses_total_sequence_heads(replay, monkeypatch, N, HV, bv):
+    assert _bv(replay, monkeypatch, "gfx942", N, HV) == bv
 
 
-@pytest.mark.parametrize("index", range(5), ids=["q", "k", "v", "g", "beta"])
-def test_gfx942_unmeasured_input_dtypes_keep_existing_tiles(replay, monkeypatch, index):
-    dtypes = [torch.bfloat16] * 5
-    dtypes[3] = torch.float32
-    dtypes[index] = torch.float16
-    assert (
-        _bv(replay, monkeypatch, "gfx942", 1, HV=24, input_dtypes=tuple(dtypes)) == 64
-    )
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("T", [2, 3, 4])
+def test_multi_token_verify_uses_small_batch_rule(replay, monkeypatch, gfx, T):
+    assert _bv(replay, monkeypatch, gfx, 2, HV=24, T=T) == 16
 
 
-@pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx1200"])
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("shape", [{"T": 1}, {"is_kda": True}])
+def test_t1_and_kda_keep_existing_tiles(replay, monkeypatch, gfx, shape):
+    assert _config(replay, monkeypatch, gfx, 1, HV=24, **shape) == (64, 1, 3)
+
+
+@pytest.mark.parametrize(("V", "bv"), [(8, 8), (16, 16), (17, 16), (128, 16)])
+def test_gfx942_tile_is_capped_by_value_width(replay, monkeypatch, V, bv):
+    assert _bv(replay, monkeypatch, "gfx942", 1, HV=24, V=V) == bv
+
+
+def test_gfx942_rule_uses_runtime_architecture(replay, monkeypatch):
+    assert _bv(replay, monkeypatch, "gfx90a", 2, HV=24, runtime_gfx="gfx942") == 16
+    assert _bv(replay, monkeypatch, "gfx942", 2, HV=24, runtime_gfx="gfx90a") == 64
+
+
+@pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx1200", "gfx90a"])
 def test_new_shape_does_not_change_other_architectures(replay, monkeypatch, gfx):
     assert _bv(replay, monkeypatch, gfx, 1, HV=24) == (16 if gfx == "gfx950" else 64)
