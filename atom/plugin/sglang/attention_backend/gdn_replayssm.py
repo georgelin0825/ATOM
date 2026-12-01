@@ -22,12 +22,6 @@ from typing import Any
 
 import torch
 
-from atom.model_ops.fla_ops.replayssm import (
-    flush_threshold_ok,
-    replayssm_commit,
-    replayssm_flush_wait,
-    replayssm_materialize,
-)
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
@@ -36,7 +30,7 @@ _LOGGED = False
 
 
 class ReplaySSMRuntime:
-    """One record ring per GDN layer, one cursor shared by every layer."""
+    """One layer-major record ring, with a cursor shared by every layer."""
 
     def __init__(self) -> None:
         self.write_pos: torch.Tensor | None = None
@@ -47,6 +41,7 @@ class ReplaySSMRuntime:
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
+        self.layer_major_bufs: tuple[torch.Tensor, ...] | None = None
 
     def reset(self) -> None:
         self.write_pos = None
@@ -55,6 +50,7 @@ class ReplaySSMRuntime:
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
+        self.layer_major_bufs = None
 
 
 _RUNTIME = ReplaySSMRuntime()
@@ -109,16 +105,23 @@ def _cache_len(max_query_len: int) -> int:
     requested = int(envs.ATOM_REPLAYSSM_CACHE_LEN)
     needed = 2 * max_query_len
     cache_len = max(requested, needed)
-    if not flush_threshold_ok(cache_len, max_query_len):
+    if not _replay_ops().flush_threshold_ok(cache_len, max_query_len):
         raise RuntimeError(
             f"ReplaySSM cache_len={cache_len} is below 2*verify_window=" f"{needed}."
         )
     return cache_len
 
 
+def _replay_ops():
+    # Routing and pool layout are CPU-testable without importing GPU kernels.
+    from atom.model_ops.fla_ops import replayssm
+
+    return replayssm
+
+
 def prepare_layer(
     layer_num: int,
-    temporal: torch.Tensor,
+    pool: Any,
     *,
     num_v_heads: int,
     head_k_dim: int,
@@ -126,20 +129,33 @@ def prepare_layer(
     max_query_len: int,
     activation: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    """Allocate this layer's ring on the first verify. Addresses stay put."""
+    """Allocate every layer once, then return this pool index's stable views."""
     global _LOGGED
     install_sglang_replayssm_commit()
+    # TARGET_VERIFY already called mamba2_layer_cache, which gets this index
+    # through mamba2_layer_index and performs the layer's HiCache wait.
+    layer_index = pool.mamba_map[layer_num]
+    temporal = pool.mamba_pool.mamba_cache.temporal
+    layers, slots = temporal.shape[:2]
+    if tuple(temporal.shape[2:]) != (num_v_heads, head_k_dim, head_v_dim):
+        raise RuntimeError("ReplaySSM ring and checkpoint layouts must match.")
     if torch.cuda.is_current_stream_capturing() and _RUNTIME.write_pos is None:
         raise RuntimeError(
             "ReplaySSM record buffers must be allocated on the eager "
             "TARGET_VERIFY warmup, before CUDA graph capture."
         )
     cache_len = _cache_len(max_query_len)
+    shape = (layers, slots, num_v_heads, cache_len)
     if _RUNTIME.write_pos is None:
-        slots = int(temporal.shape[0])
-        _RUNTIME.write_pos = torch.zeros(
-            slots, dtype=torch.int32, device=temporal.device
+        device, dtype = temporal.device, activation.dtype
+        _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
+        _RUNTIME.layer_major_bufs = (
+            torch.zeros(*shape, head_k_dim, dtype=dtype, device=device),
+            torch.zeros(*shape, head_v_dim, dtype=dtype, device=device),
+            torch.zeros(*shape, dtype=torch.float32, device=device),
+            torch.zeros(layers, slots, num_v_heads, dtype=torch.int32, device=device),
         )
+        _RUNTIME.flush_wait = _replay_ops().replayssm_flush_wait()
         _RUNTIME.cache_len = cache_len
         _RUNTIME.max_query_len = max_query_len
         _RUNTIME.engaged = True
@@ -153,32 +169,21 @@ def prepare_layer(
                 envs.ATOM_REPLAYSSM_ROUTE,
                 max_query_len,
             )
-    elif _RUNTIME.max_query_len != max_query_len or _RUNTIME.cache_len != cache_len:
+    elif (
+        _RUNTIME.max_query_len != max_query_len
+        or _RUNTIME.cache_len != cache_len
+        or _RUNTIME.layer_major_bufs[0].shape != (*shape, head_k_dim)
+        or _RUNTIME.layer_major_bufs[1].shape != (*shape, head_v_dim)
+        or _RUNTIME.layer_major_bufs[0].dtype != activation.dtype
+        or _RUNTIME.layer_major_bufs[0].device != temporal.device
+    ):
         raise RuntimeError(
-            "ReplaySSM verify window changed from "
-            f"{_RUNTIME.max_query_len} to {max_query_len} after the ring "
-            "was allocated."
+            "ReplaySSM verify window or ring layout changed after allocation."
         )
-    bufs = _RUNTIME.bufs.get(layer_num)
+    bufs = _RUNTIME.bufs.get(layer_index)
     if bufs is None:
-        slots = int(_RUNTIME.write_pos.shape[0])
-        if int(temporal.shape[0]) != slots:
-            raise RuntimeError(
-                "ReplaySSM temporal slot count "
-                f"{temporal.shape[0]} does not match the cursor length {slots}."
-            )
-        hv = num_v_heads
-        device = temporal.device
-        dtype = activation.dtype
-        bufs = (
-            torch.zeros(slots, hv, cache_len, head_k_dim, dtype=dtype, device=device),
-            torch.zeros(slots, hv, cache_len, head_v_dim, dtype=dtype, device=device),
-            torch.zeros(slots, hv, cache_len, dtype=torch.float32, device=device),
-            torch.zeros(slots, hv, dtype=torch.int32, device=device),
-        )
-        _RUNTIME.bufs[layer_num] = bufs
-        if _RUNTIME.flush_wait is None:
-            _RUNTIME.flush_wait = replayssm_flush_wait()
+        bufs = tuple(tensor[layer_index] for tensor in _RUNTIME.layer_major_bufs)
+        _RUNTIME.bufs[layer_index] = bufs
     return (*bufs, _RUNTIME.write_pos, _RUNTIME.flush_wait)
 
 
@@ -276,7 +281,7 @@ def _commit_accepted(
     # Chain verify: step index of the last accepted token, plus one, is the
     # accept count including the bonus. A full reject is -1 and commits 0.
     num_accepted = (last_correct_step_indices + 1).to(torch.int32)
-    replayssm_commit(
+    _replay_ops().replayssm_commit(
         _RUNTIME.write_pos,
         slot_idx,
         num_accepted,
@@ -312,25 +317,31 @@ def _materialize_track_states(
     track_idx: torch.Tensor,
     steps: torch.Tensor,
 ) -> None:
-    """Write each tracked step's SSM state into its radix track slot.
-
-    One launch per GDN layer, all on the device: untracked rows carry step -1
-    and the kernel skips them, so no mask is read back to the host.
-    """
-    if not track_idx.is_contiguous():
-        track_idx = track_idx.contiguous()
-    if not steps.is_contiguous():
-        steps = steps.contiguous()
+    """Fold every layer into its radix track slot with the existing Native API."""
+    ring = _RUNTIME.layer_major_bufs
+    if ring is None or slot_idx.numel() == 0:
+        return
     pool = linear.req_to_token_pool
-    for layer_num, (buf_k, buf_u, buf_g, _) in _RUNTIME.bufs.items():
-        replayssm_materialize(
-            pool.mamba2_layer_cache(layer_num).temporal,
-            buf_k,
-            buf_u,
-            buf_g,
-            _RUNTIME.write_pos,
-            slot_idx,
-            track_idx,
-            steps,
-            _RUNTIME.max_query_len,
-        )
+    # Keep each live accessor's HiCache wait before reading the shared storage.
+    for layer_num in pool.mamba_map:
+        pool.mamba2_layer_index(layer_num)
+    temporal = pool.mamba_pool.mamba_cache.temporal
+    layers, slots = temporal.shape[:2]
+    if temporal.shape[:2] != ring[0].shape[:2]:
+        raise RuntimeError("ReplaySSM checkpoint and ring slot counts changed.")
+    base = torch.arange(layers, device=slot_idx.device)[:, None] * slots
+    # Unlike Native's live-only callers, the plugin can carry negative pad IDs.
+    # Preserve them: adding a later layer's base must not turn -1 into a slot.
+    src = torch.where(slot_idx >= 0, base + slot_idx, -1).flatten()
+    dst = torch.where(track_idx >= 0, base + track_idx, -1).flatten()
+    _replay_ops().replayssm_materialize(
+        *(
+            tensor.view(layers * slots, *tensor.shape[2:])
+            for tensor in (temporal, *ring[:3])
+        ),
+        _RUNTIME.write_pos.repeat(layers),
+        src,
+        dst,
+        steps.repeat(layers),
+        _RUNTIME.max_query_len,
+    )
