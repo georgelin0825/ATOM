@@ -603,9 +603,12 @@ HIDDEN, KV_DIM, Q_LORA = 5120, 512, 1280
 
 
 def _fp8(rows: int, cols: int, fill: int = 0):
-    w = torch.full((rows, cols), fill, dtype=torch.uint8).view(FP8)
-    w.is_shuffled = True
-    return nn.Parameter(w, requires_grad=False)
+    w = nn.Parameter(
+        torch.full((rows, cols), fill, dtype=torch.uint8).view(FP8),
+        requires_grad=False,
+    )
+    w.is_shuffled = True  # (on the parameter: a new tensor would not carry it)
+    return w
 
 
 def _e8m0(rows: int, cols: int):
@@ -668,7 +671,17 @@ class _CtxDraft(nn.Module):
 
 def _ctx_draft():
     dc = gpu_stack_import("atom.models.deepseek_v41.mono.kernels.draft_ctx")
-    rmsnorm = gpu_stack_import("atom.model_ops.layernorm").RMSNorm
+    cls = gpu_stack_import("atom.model_ops.layernorm").RMSNorm
+
+    def rmsnorm(dim, eps):
+        """ATOM's RMSNorm as the launch reads it (its weight and eps), without
+        the TP group its constructor asks for."""
+        norm = cls.__new__(cls)
+        nn.Module.__init__(norm)
+        norm.weight = nn.Parameter(torch.ones(dim, dtype=BF16), requires_grad=False)
+        norm.eps = eps
+        return norm
+
     return _CtxDraft(rmsnorm, dc), dc
 
 
