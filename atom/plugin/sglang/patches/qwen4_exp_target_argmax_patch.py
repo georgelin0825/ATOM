@@ -8,6 +8,7 @@ EAGLE body with a private torch view; keep all other globals live so later
 verify-kernel hooks remain effective. No process-global torch binding changes.
 """
 
+import dis
 import hashlib
 import inspect
 import logging
@@ -21,8 +22,8 @@ from atom.plugin.sglang.patches import qwen4_exp_rocm_patch
 
 logger = logging.getLogger(__name__)
 _TARGET = "sglang.srt.speculative.eagle_utils.eagle_sample"
-# Audited eagle_sample from SGLang baa9befa (0.5.20). A changed body must be
-# reviewed before using its private torch view; unknown versions stay upstream.
+# Audited eagle_sample from SGLang release/v0.5.22 (baa9befa38). A changed body
+# must be reviewed before its private torch view is used; unknown bodies stay upstream.
 _EAGLE_SOURCE_SHA256 = (
     "e77f221bb2d593781da8b847f5f0bef3bf08473b98a5ab0ec16d85c37e80d999"
 )
@@ -75,6 +76,18 @@ class _EagleGlobals(dict):
         return self.source[name]
 
 
+def _writes_module_globals(code):
+    """Private globals forward reads only, including in nested code objects."""
+    return any(
+        instruction.opname in {"STORE_GLOBAL", "DELETE_GLOBAL"}
+        for instruction in dis.get_instructions(code)
+    ) or any(
+        _writes_module_globals(value)
+        for value in code.co_consts
+        if isinstance(value, CodeType)
+    )
+
+
 def _specialize_eagle_sample(original):
     """Bind the audited original code once, without copying the verify algorithm."""
     if (
@@ -104,7 +117,7 @@ def _specialize_eagle_sample(original):
             for code in module.co_consts
             if isinstance(code, CodeType) and code.co_name == "eagle_sample"
         )
-        if original.__code__ != expected:
+        if original.__code__ != expected or _writes_module_globals(expected):
             return None
     except (OSError, TypeError, SyntaxError, StopIteration):
         return None
@@ -132,10 +145,15 @@ def register_qwen4_exp_target_argmax():
         )
         return
     _registered = True
-    if not eagle_utils._is_hip:
+    if not getattr(eagle_utils, "_is_hip", False):
         return
-    original = eagle_utils.eagle_sample
-    if _TARGET in HookRegistry._patched or HookRegistry._hooks.get(_TARGET):
+    original = getattr(eagle_utils, "eagle_sample", None)
+    patched = getattr(HookRegistry, "_patched", None)
+    hooks = getattr(HookRegistry, "_hooks", None)
+    if patched is None or hooks is None:
+        logger.warning("Qwen4Exp target argmax: hook state unavailable; using upstream")
+        return
+    if _TARGET in patched or hooks.get(_TARGET):
         logger.warning("Qwen4Exp target argmax: existing EAGLE hook; using upstream")
         return
     private = _specialize_eagle_sample(original)
@@ -154,8 +172,8 @@ def register_qwen4_exp_target_argmax():
                 warned = True
             return current(verify_input, batch, logits_output, *args, **kwargs)
         if (
-            not qwen4_exp_rocm_patch._qwen4_exp_hip
-            or not current.__globals__["_is_hip"]
+            not getattr(qwen4_exp_rocm_patch, "_qwen4_exp_hip", False)
+            or not current.__globals__.get("_is_hip", False)
             or batch.forward_mode.is_idle()
             or not batch.sampling_info.is_all_greedy
             or verify_input.tree_topk != 1

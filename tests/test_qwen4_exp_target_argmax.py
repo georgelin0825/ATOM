@@ -3,13 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU contract tests; the real SGLang and AITER integrations run separately."""
 
+import ast
 import hashlib
+import importlib.metadata
+import os
 import sys
-from types import SimpleNamespace
+from pathlib import Path
+from types import CodeType, FunctionType, SimpleNamespace
 
 import pytest
 import torch
-
 from atom.plugin.sglang.patches import qwen4_exp_target_argmax_patch as patch
 
 # A small external caller lets CPU CI exercise isolation without installing
@@ -182,7 +185,17 @@ def test_registration_precedes_model_recognition_and_is_idempotent(
 
 
 @pytest.mark.parametrize(
-    "reason", ["hip", "idle", "sampling", "tree", "wrapper", "body"]
+    "reason",
+    [
+        "hip",
+        "missing_hip",
+        "missing_model_flag",
+        "idle",
+        "sampling",
+        "tree",
+        "wrapper",
+        "body",
+    ],
 )
 def test_hook_falls_back_without_selector(registered_hook, monkeypatch, reason):
     original, namespace, _registry, hook, verify, batch, output = registered_hook
@@ -194,6 +207,10 @@ def test_hook_falls_back_without_selector(registered_hook, monkeypatch, reason):
     monkeypatch.setattr(patch, "greedy_target_ids", unexpected)
     if reason == "hip":
         namespace["_is_hip"] = False
+    elif reason == "missing_hip":
+        namespace.pop("_is_hip")
+    elif reason == "missing_model_flag":
+        monkeypatch.delattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_hip")
     elif reason == "idle":
         batch.forward_mode.is_idle = lambda: True
     elif reason == "sampling":
@@ -283,3 +300,110 @@ def test_registry_reset_does_not_reinstall_existing_wrapper(registered_hook):
     registry._patched.clear()
     patch.register_qwen4_exp_target_argmax()
     assert not registry._hooks
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "global state\nstate = 1",
+        "global state\ndel state",
+        "def nested():\n    global state\n    state = 1\nnested()",
+        "def nested():\n    global state\n    del state\nnested()",
+    ],
+)
+def test_private_body_cannot_write_module_globals(tmp_path, monkeypatch, body):
+    source = _CALLER.replace(
+        "    logits = transform",
+        "    " + body.replace("\n", "\n    ") + "\n    logits = transform",
+    )
+    path = tmp_path / "eagle_global_writer.py"
+    path.write_text(source)
+    state = object()
+    namespace = {"torch": torch, "state": state}
+    # The fixed cases above are source fixtures, never an executed EAGLE call.
+    exec(compile(source, str(path), "exec"), namespace)  # noqa: S102
+    monkeypatch.setattr(
+        patch, "_EAGLE_SOURCE_SHA256", hashlib.sha256(source.encode()).hexdigest()
+    )
+    assert patch._specialize_eagle_sample(namespace["eagle_sample"]) is None
+    assert namespace["state"] is state
+
+
+@pytest.mark.parametrize("missing", ["_is_hip", "_patched", "_hooks", "eagle_sample"])
+def test_registration_with_missing_upstream_attributes(
+    external_caller, monkeypatch, missing
+):
+    original, _ = external_caller
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unknown hook state must keep upstream")
+
+    registry = SimpleNamespace(_hooks={}, _patched=set(), register=unexpected)
+    eagle_utils = SimpleNamespace(eagle_sample=original, _is_hip=True)
+    delattr(registry if missing in ("_patched", "_hooks") else eagle_utils, missing)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=registry, HookType=SimpleNamespace(AROUND=object())
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.speculative", SimpleNamespace(eagle_utils=eagle_utils)
+    )
+    monkeypatch.setattr(patch, "_registered", False)
+    patch.register_qwen4_exp_target_argmax()
+
+
+def test_supported_sglang_eagle_body_matches_pin():
+    """Audit installed/explicit SGLang source without importing its GPU modules."""
+    explicit = os.environ.get("ATOM_TEST_SGLANG_EAGLE_SOURCE")
+    if explicit:
+        path = Path(explicit)
+    else:
+        try:
+            distribution = importlib.metadata.distribution("sglang")
+        except importlib.metadata.PackageNotFoundError:
+            pytest.skip("SGLang source unavailable; set ATOM_TEST_SGLANG_EAGLE_SOURCE")
+        path = Path(distribution.locate_file("sglang/srt/speculative/eagle_utils.py"))
+    _assert_eagle_source_is_audited(path)
+
+
+def _assert_eagle_source_is_audited(path):
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "eagle_sample"
+    ]
+    assert len(nodes) == 1 and not nodes[0].decorator_list
+    body = "".join(
+        source.splitlines(keepends=True)[nodes[0].lineno - 1 : nodes[0].end_lineno]
+    )
+    assert hashlib.sha256(body.encode()).hexdigest() == patch._EAGLE_SOURCE_SHA256
+    module = compile(
+        source, str(path), "exec", dont_inherit=True, optimize=sys.flags.optimize
+    )
+    code = next(
+        value
+        for value in module.co_consts
+        if isinstance(value, CodeType) and value.co_name == "eagle_sample"
+    )
+    # Compile-only audit: no dependency module or model code executes.
+    original = FunctionType(code, {"torch": torch}, "eagle_sample", (None, None))
+    original.__kwdefaults__ = {"watermark_state": None, "watermark_full_mask": True}
+    assert patch._specialize_eagle_sample(original) is not None
+
+
+def test_changed_source_does_not_satisfy_pin(external_caller, tmp_path):
+    # external_caller binds the original source pin; keep it while changing the body.
+    path = tmp_path / "changed_eagle.py"
+    path.write_text(
+        _CALLER.replace(
+            "    ids = torch.argmax",
+            "    logits = logits.clone()\n    ids = torch.argmax",
+        )
+    )
+    with pytest.raises(AssertionError):
+        _assert_eagle_source_is_audited(path)
