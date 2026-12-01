@@ -170,7 +170,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
-from atom.utils.region_graph import ReqGraph, TokenGraph
+from atom.utils.region_graph import ReqGraph, TokenGraph, retain_eager_cache
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
@@ -4668,6 +4668,10 @@ class ModelRunner:
                 gc.enable()
                 gc.collect()
 
+        # Serving KV is already allocated. Prime before capture so request
+        # graphs can retain the eager cache without a second warmup afterward.
+        # Measure graph growth from this baseline, excluding the primed cache.
+        self.warmup_mixed_cache()
         _rsv_before_capture = torch.cuda.memory_reserved()
         _alloc_before_capture = torch.cuda.memory_allocated()
 
@@ -4731,7 +4735,12 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
-        with pause_gc(), graph_capture(), self.capture_profiler as prof:
+        with (
+            pause_gc(),
+            graph_capture(),
+            retain_eager_cache(self.config.enable_mixed_prefill_decode),
+            self.capture_profiler as prof,
+        ):
             for max_q_len in q_buckets:
                 capture_range = (
                     tqdm.tqdm(self.capture_sizes)
@@ -4900,10 +4909,6 @@ class ModelRunner:
                 _alloc_bytes / (1 << 30),
             )
 
-        # Prime only after graph pools have been measured. Retained eager cache
-        # belongs in the final device usage, not in the graph-pool accounting.
-        self.warmup_mixed_cache()
-
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()
         actual_usage = total_after - free_after
@@ -4943,7 +4948,8 @@ class ModelRunner:
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
-        torch.cuda.empty_cache()
+        if not self.config.enable_mixed_prefill_decode:
+            torch.cuda.empty_cache()
 
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at

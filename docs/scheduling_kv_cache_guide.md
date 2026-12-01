@@ -965,16 +965,17 @@ and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 prove that every future allocator fragmentation pattern is bounded.
 
 
-After the serving KV pool and CUDA graphs are allocated (or after KV setup in
-eager mode), mixed startup primes the allocator again on the actual pool. The
-largest mixed token shape runs first, followed by bounded token growth and
-mixed/decode alternation. Starting with the largest shape lets smaller forwards
-reuse those free blocks instead of retaining successively larger near-sized
-blocks. The cache is kept for serving; this warmup does not call `empty_cache`
-or allocate a persistent mixed attention workspace. Synthetic request history
-and writes into KV/state are cleared without replacing the pool or its graph
-addresses. If the serving pool cannot back the maximum-token synthetic batch,
-all ranks skip this priming pass together and log the capacity constraint.
+After allocating serving KV, mixed startup primes the allocator on that pool,
+before recording graphs. It covers the largest prefill and decode segments,
+including DP-unified pure decode and both full-width and q=1 verification under
+DSpark. KV is allocated first so long-lived KV tensors do not split the large
+free blocks intended for eager forwards. Target and draft request captures
+retain this cache in a scoped capture mode; prefill recording also keeps it.
+There is no additional post-capture warmup, persistent mixed attention
+workspace, or change to capture behavior with mixed disabled. Eager mode
+performs the same priming without graph capture. Synthetic request history
+and writes into KV/state are cleared in place. If the serving pool cannot back
+all synthetic layouts, all ranks skip priming together and log the constraint.
 
 Cached reservations are reported separately from the live-memory budget: they
 are reusable allocator blocks, not a fixed deduction from KV capacity. The

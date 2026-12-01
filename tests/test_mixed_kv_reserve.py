@@ -68,7 +68,7 @@ def test_impossible_mixed_shape_is_not_profiled():
 
 @pytest.mark.parametrize("fail_forward", [False, True])
 @pytest.mark.parametrize("speculative", [False, True])
-def test_post_capture_warmup_keeps_cache_and_cleans_real_kv(
+def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     monkeypatch, fail_forward, speculative
 ):
     from atom.model_engine import mixed_profile
@@ -143,14 +143,11 @@ def test_post_capture_warmup_keeps_cache_and_cleans_real_kv(
             mixed_profile.warmup_mixed_cache(runner)
     else:
         mixed_profile.warmup_mixed_cache(runner)
-        assert len(observed) == 51
-        width, decodes = (8, 32) if speculative else (1, 256)
-        assert observed[0] == (16128, decodes, width)
-        assert observed[1:18] == mixed_profile_growth_shapes(
-            16384, 512, width, 1048569 if speculative else 1048576
-        )
+        expected = [(16383, 1, 1), (15873, 511, 1), (0, 512, 1)]
+        if speculative:
+            expected = [(16376, 1, 8), (12296, 511, 8), *expected, (0, 512, 8)]
+        assert observed == expected
         assert all(p + d * q <= 16384 for p, d, q in observed)
-        assert observed[-2:] == [(16128, decodes, width), (0, decodes, width)]
     assert memory["reserved"] > 120
     assert pool.data_ptr() == original_ptr and not pool.any()
     assert runner.gpu_forward_metrics is original_metrics
@@ -191,6 +188,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
         device="cpu",
         config=SimpleNamespace(
             enable_mixed_prefill_decode=True,
+            enable_dp_attention=True,
             max_num_seqs=512,
             max_model_len=8192,
             speculative_config=None,
@@ -215,6 +213,77 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
         mixed_profile.warmup_mixed_cache(runner)
     runner.forward.assert_not_called()
     assert "smallest serving pool has 100" in caplog.text
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_capture_retains_eager_cache_only_in_startup_scope(
+    monkeypatch, enabled, fail_forward
+):
+    from contextlib import contextmanager
+
+    from atom.utils import region_graph
+
+    events = []
+    graph = SimpleNamespace(
+        capture_begin=lambda **kw: events.append(("begin", kw)),
+        capture_end=lambda: events.append("end"),
+    )
+
+    @contextmanager
+    def default_capture(g, pool, **kwargs):
+        assert g is graph and pool == (1, 2)
+        events.append("empty")
+        yield
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    monkeypatch.setattr(torch.cuda, "graph", default_capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
+
+    def forward():
+        events.append("forward")
+        if fail_forward:
+            raise ValueError("forward failed")
+
+    def record():
+        with region_graph.retain_eager_cache(enabled):
+            region_graph._record_whole(forward, pool=(1, 2))
+
+    if fail_forward:
+        with pytest.raises(ValueError, match="forward failed"):
+            record()
+    else:
+        record()
+    if enabled:
+        assert events == [
+            "sync",
+            ("begin", {"pool": (1, 2), "capture_error_mode": "thread_local"}),
+            "forward",
+            "end",
+        ]
+    else:
+        assert events == ["empty", "forward"]
+    events.clear()
+    region_graph._record_whole(lambda: None, pool=(1, 2))
+    assert events == ["empty"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_prefill_capture_preserves_primed_mixed_cache(
+    monkeypatch, runner_module, mixed
+):
+    events = []
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        disagg_is_decode=False, enable_mixed_prefill_decode=mixed
+    )
+    runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
+    runner._record_tr_graphs = lambda: events.append("token")
+    runner._record_prefill_req_graphs = lambda: events.append("request")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    runner._record_prefill_graphs()
+    assert events == (["token", "request"] if mixed else ["token", "request", "empty"])
 
 
 @pytest.mark.parametrize(
