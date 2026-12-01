@@ -91,6 +91,17 @@ On by default, off in `optimizations_bitexact.yaml` (with `sdpa_drop_true_masks`
 | `prefill_graph` | The frozen video prefill replays a CUDA graph. |
 | `xattn_kv` | Cross-attention K/V of the context once per condition (+0.76 GB per rank). |
 
+### `simwam`, AITER Triton kernels
+
+Off by default until their GPU checks are done. Lumen-RL#51's own Triton kernels are replaced by AITER ops, wrapped in `aiter_fusions.py` with torch backwards.
+
+| Key | What it does |
+|---|---|
+| `exact_gate` | `GateModule` (`x + gate * residual`, twice per block) in one launch of `fused_indexed_gated_residual` with `round_intermediate`: bit-identical. Denoising -4% on Lumen-RL. |
+| `triton_rope` | `rope_apply` on AITER's cached-table RoPE (GPT-J pairs, fp32) instead of float64 complex arithmetic. |
+| `triton_rmsnorm_bwd` | With `aiter_rmsnorm`, the input gradient in one `rms_norm_backward` launch. Needs [aiter#8979](https://github.com/ROCm/aiter/pull/8979). |
+| `fused_ln_modulate` | `modulate(norm(x), shift, scale)` before self-attention and the FFN in one `fused_layernorm_indexed_adaln` launch each way. Needs [aiter#8980](https://github.com/ROCm/aiter/pull/8980). GPU phases -6.5% on Lumen-RL. |
+
 Lumen-RL, 4 GPUs, 60 steps, adding one switch at a time: 810 ms; `sdpa_drop_true_masks` 748; `batched_gemm` 625.5; `batched_logp_nograd` 606; `aiter_rmsnorm` 563.5. On 2 GPUs: `prefill_graph` -4.2%, `sdpa_aiter_backward` -8.5%, `xattn_kv` -8.9% of the GPU phases.
 
 ## Reference numbers (Lumen-RL, not yet re-measured on this image)
@@ -120,7 +131,7 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 - **Layout:** SimWAM is pinned and cloned by `setup_env.sh` (the FlowGRPO pattern); Lumen is the in-tree `atomrl.lumen`.
 - **In `atomrl.lumen`, off by default:** the mask fallback of `hf_attn_patch` (`hf_attn_mask_fallback`), capture-safe unit scales in the attention dispatcher, `sdpa_drop_true_masks` / `sdpa_aiter_backward`, `aiter_layernorm`, and `patch_rmsnorm_class`.
 - **Switches:** YAML instead of about 40 environment variables. Dropped: `AITER_FMHA_GRAD`, `COMPILE_RMSNORM`, `FUSED_MODULATE`, `LORA_ADDMM`, `NUMA_AFFINITY`, `PREFILL_NOCOPY`, `CAPTURE_OPLOG`, `BATCHED_LOGP_VERIFY`, `BATCHED_CHUNK`, `LEAN_ATTN=loop`, `XATTN_GROUPED=1`, `TRAIN_GRAPH_WARMUP` (fixed at 3), `PDM_PREFETCH=rollout` and `MANUAL_DP_GRAD_AVG=fp32` (all off by default or diagnostic), and the bit-identical `KV_SLOT_SHARED_NOGRAD`, `KV_SLOT_STEP_SHARED`, `EXPAND_VIEW`, `VIS_BACKGROUND` and `EVAL_EMPTY_CACHE`.
-- **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels come separately.
+- **Not ported:** `lumen_linear`'s LoRA GEMM hook, the DeepSpeed overflow-check patch, `LORA_CAT` (no gain beyond noise in an ablation), AITER's tuned GEMM table and the FlyDSL VAE convolutions.
 
 ## Files
 
@@ -132,5 +143,6 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 | `options.py`, `configs/optimizations*.yaml` | The switches. |
 | `plugin.py` | `enable_lumen` and the training-loop patches. |
 | `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
+| `aiter_fusions.py` | AITER fused ops of the kernel switches. |
 | `run_navtest_eval.sh`, `patches/eval_navsim_lumen.patch`, `tools/score_pdms.py` | navtest inference and PDMS. |
 | `examples.yaml` | `run.sh` entries. |
