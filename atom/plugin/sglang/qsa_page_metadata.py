@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Fill SGLang page-table metadata without temporary gather tensors."""
 
 import torch
@@ -7,7 +8,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["LIVE"])
 def _fill_qsa_block_tables_kernel(
     Out,
     ReqToToken,
@@ -22,7 +23,7 @@ def _fill_qsa_block_tables_kernel(
     POOL_ROWS: tl.constexpr,
     OUT_PAGES: tl.constexpr,
     COPY_PAGES: tl.constexpr,
-    LIVE: tl.constexpr,
+    LIVE,
     PAGE_SIZE: tl.constexpr,
     HAS_SEQ: tl.constexpr,
     BLOCK: tl.constexpr,

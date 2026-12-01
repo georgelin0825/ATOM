@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Differential checks against the original torch page-table operation."""
 
 from types import SimpleNamespace
@@ -222,3 +223,22 @@ def test_supported_bridge_uses_fused_route(monkeypatch):
     out, kw = make_inputs(bs=1, live=1, width=16384, pages=256)
     assert_pair(out, kw)
     assert routes == [True], "the actual bridge must execute the nonempty fused route"
+
+
+@pytest.mark.parametrize("no_seq", [False, True])
+def test_live_batch_changes_reuse_one_kernel(no_seq):
+    metadata = gpu_stack_import("atom.plugin.sglang.qsa_page_metadata")
+    kernel = metadata._fill_qsa_block_tables_kernel
+    cache = kernel.device_caches[torch.cuda.current_device()][0]
+    saved = dict(cache)
+    # Isolate variants warmed by other cases, without touching the disk cache.
+    cache.clear()
+    try:
+        out, kw = make_inputs(bs=8, live=8, no_seq=no_seq)
+        for live in (0, 1, 2, 3, 4, 7, 8, 3, 0):
+            kw["live_bs"] = live
+            assert_pair(out, kw)
+            assert len(cache) == 1, f"live_bs={live} created a new JIT variant"
+    finally:
+        cache.clear()
+        cache.update(saved)
