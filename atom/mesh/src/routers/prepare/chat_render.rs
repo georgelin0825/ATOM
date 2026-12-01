@@ -39,8 +39,10 @@ const ENCODER_KWARGS: [&str; 6] = [
     "return_multi_modal_data",
 ];
 
-/// Kimi-K3's channel openers (`kimi_k3_tokens.py`).
-const K3_OPENERS: [&str; 2] = ["<|open|>think<|sep|>", "<|open|>response<|sep|>"];
+/// Kimi-K3's think and answer channel openers (`kimi_k3_tokens.py`).
+pub(crate) const K3_THINK_OPEN: &str = "<|open|>think<|sep|>";
+pub(crate) const K3_RESPONSE_OPEN: &str = "<|open|>response<|sep|>";
+const K3_OPENERS: [&str; 2] = [K3_THINK_OPEN, K3_RESPONSE_OPEN];
 
 /// A model whose chats ATOM renders with an encoder of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
