@@ -120,7 +120,8 @@ def install_ops(hc_module, monkeypatch):
             ("hc_gated_mean_quant", mean_quant),
         ):
             monkeypatch.setattr(hc_module, name, fn)
-        monkeypatch.setattr(hc_module.tgemm, "mm", mm)
+        # Replace the binding, not a lazy MagicMock child removed by pytest teardown.
+        monkeypatch.setattr(hc_module, "tgemm", NS(mm=mm))
         return result
 
     return install
