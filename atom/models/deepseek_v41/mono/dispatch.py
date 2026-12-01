@@ -233,6 +233,8 @@ class MonoDraftModel(nn.Module):
     ) -> None:
         super().__init__()
         self.model = draft
+        # the deployment's derived weights, the target's and the draft's paths'
+        self.mono_derived = derived
         self._max_requests = (
             min(MAX_REQUESTS, MAX_MOE_ROWS // (dp_ranks * draft.block_size))
             if dp_ranks
@@ -247,6 +249,24 @@ class MonoDraftModel(nn.Module):
         # the target's mono context write (``MonoDecodeModel.write_context``),
         # set at install; None: the draft's own
         self.context_writer = None
+
+    @property
+    def _orig_mod(self) -> nn.Module:
+        """The draft whose parameters a sync of the draft writes, under its own
+        names (``weight_updater._unwrap_once``, as ``MonoDecodeModel``)."""
+        return self.model
+
+    def after_weight_update(self) -> None:
+        """A sync that writes the draft's own parameters (the updater with this
+        wrapper as its model): the deployment's derived weights, shared with
+        the target's paths, and the draft's ATOM copies re-derived in place, as
+        ``MonoDecodeModel.after_weight_update`` does for a sync of the target
+        (under inference mode, for the same reason)."""
+        with torch.inference_mode():
+            if self.mono_derived is not None:
+                self.mono_derived.rebuild()
+            copies = refresh_model_copies(None, self.model)
+        logger.info("V4.1 mono draft: ATOM's copies refreshed: %d", len(copies))
 
     def write_context_kv(self, taps, positions, slot_mapping=None, **kw):
         """The target step's context KV into the draft's windows: on the

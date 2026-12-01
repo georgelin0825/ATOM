@@ -32,13 +32,14 @@ What the audit checks is the pointers a path declares; that each rebuild reads
 only the sources it names is what the bit-exact update test checks (a model
 updated in place against one loaded from the new weights).
 
-The routing wrapper (``dispatch.MonoDecodeModel``) rebuilds every registered
-entry from its ``after_weight_update()``, which the rollout sync calls once its
-writes are done (``weight_updater``), and with them ATOM's own copies of V4.1's
-weights (``refresh_model_copies``), which mono reads none of but which serve
-the prefill, the decode steps mono does not take and the draft around it.
-Rebuilds run once per update, never per step: re-deriving every copy each step
-would cost hi about 3 GB of traffic a step.
+The routing wrappers (``dispatch.MonoDecodeModel``, and ``MonoDraftModel`` for
+a sync of the draft's own parameters) rebuild every registered entry from their
+``after_weight_update()``, which the rollout sync calls once its writes are
+done (``weight_updater``), and with them ATOM's own copies of V4.1's weights
+(``refresh_model_copies``), which mono reads none of but which serve the
+prefill, the decode steps mono does not take and the draft around it. Rebuilds
+run once per update, never per step: each re-reads and re-writes every derived
+buffer (hi's packs: 1.5 GiB a rank at TP8, 4.4 GiB at TP2).
 """
 
 from __future__ import annotations
@@ -264,8 +265,9 @@ class DerivedWeights:
 
     def rebuild(self) -> RebuildReport:
         """Re-derive every entry in place, each destination at its address:
-        once per update, so every entry rather than only those whose sources
-        the update wrote (hi's packs, about 3 GB, a few milliseconds)."""
+        once per update, every entry rather than only those whose sources the
+        update wrote (hi at TP8 on MI355X: about 0.1 s a rank, ATOM's copies
+        included)."""
         t0 = time.perf_counter()
         for entry in self.entries:
             addresses = {k: v.data_ptr() for k, v in entry.dests.items()}

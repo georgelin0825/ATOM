@@ -824,6 +824,32 @@ def test_the_rollout_sync_rebuilds_through_the_v41_wrapper(dispatch_module):
     assert torch.equal(packed, torch.full((8, 4), 10.0))
 
 
+def test_a_sync_of_the_draft_rebuilds_through_the_v41_draft_wrapper(dispatch_module):
+    """A sync of the draft's own parameters (the updater with V4.1's draft wrapper, ``MonoDraftModel``, as its
+    model): the draft's names (``_orig_mod``), and the wrapper's ``after_weight_update()`` rebuilds the shared
+    registry in place."""
+    import torch
+
+    draft = _block_model()
+    derived = dispatch_module.DerivedWeights(models=(draft,))
+    packed = (draft.block.w.detach().t() * 2).contiguous()
+    derived.register(
+        "draft packed w",
+        (draft.block.w,),
+        {"w.p": packed},
+        lambda: packed.copy_(draft.block.w.detach().t() * 2),
+    )
+    wrapper = dispatch_module.MonoDraftModel(draft, 0, derived)
+    updater = _updater(wrapper)
+    assert updater._sync_target_model() is draft
+    address = packed.data_ptr()
+
+    updater.update_weights([("block.w", torch.full((4, 8), 3.0))])
+
+    assert packed.data_ptr() == address
+    assert torch.equal(packed, torch.full((8, 4), 6.0))
+
+
 def test_a_model_without_mono_takes_the_sync_unchanged():
     import torch
 
