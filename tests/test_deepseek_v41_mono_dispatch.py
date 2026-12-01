@@ -6,8 +6,7 @@
 Under in-place weight updates the layer kernel's launches read every weight in place: the compressor its bf16 norms,
 the draft's context write each stage's own ``wkv`` rows (not DSpark's fused copy), the Engram gate ``q_weight`` and
 ``k_weight`` (not ``EngramOp.gate_weight``); its runner's audit refuses, under a runner that takes weight updates, a
-weight it holds that is neither a parameter nor registered, and its draft runner one taking DSpark's cached noise row;
-the routing wrapper hands the rollout sync the model (``_orig_mod``) and rebuilds the registry after it.
+weight it holds that is neither a parameter nor registered.
 """
 
 from types import SimpleNamespace
@@ -751,45 +750,16 @@ def test_runner_audit_passes_in_place_weights_and_refuses_a_copy(monkeypatch):
     def runner(layer_tensors):
         r = runner_module.V41MonoDecodeRunner.__new__(runner_module.V41MonoDecodeRunner)
         r.layers = [SimpleNamespace(layer_id=0, tensors=layer_tensors)]
-        r.derived, r._read_models = DerivedWeights(True), (model, None)
+        r.derived = DerivedWeights(True, models=(model, None))
         return r
 
-    passing = runner(dict(model.named_parameters()))
-    passing._audit_agreed(None)
-    assert set(passing.derived.audits.values()) == {None}
+    runner(dict(model.named_parameters()))._audit_agreed(None)
 
     refused = runner({"weight": model.weight.detach().float().clone()})
     with pytest.raises(MonoUnsupported, match="layer 0 weight"):
         refused._audit_agreed(None)
-
-
-def test_draft_runner_refuses_the_cached_noise_row():
-    draft_runner = gpu_stack_import("atom.models.deepseek_v41.mono.draft_runner")
-    runner = draft_runner.DraftMonoRunner.__new__(draft_runner.DraftMonoRunner)
-    runner.derived, runner.embed_peer = DerivedWeights(), None
-    runner._audit()
-    assert any("_noise_row" in (why or "") for why in runner.derived.audits.values())
-
-
-def test_the_wrapper_hands_the_sync_the_model_and_rebuilds_after_it():
-    """``MonoDecodeModel`` to the rollout sync (``weight_updater``): the model's parameters under the model's own
-    names (``_orig_mod``), and every derived weight rebuilt in place once the sync has written.
-    """
-    model, derived = nn.Linear(2, 2), DerivedWeights(strict=False)
-    wrapper = dispatch.MonoDecodeModel(
-        model, None, 1024, False, 0, None, None, derived=derived
-    )
-    assert wrapper.mono_derived is derived
-    assert wrapper._orig_mod is model
-    assert dict(wrapper._orig_mod.named_parameters()).keys() == {"weight", "bias"}
-    packed = (model.weight.detach() * 2).contiguous()
-    derived.register(
-        "w x2",
-        (model.weight,),
-        {"w": packed},
-        lambda: packed.copy_(model.weight.detach() * 2),
-    )
-    with torch.no_grad():
-        model.weight.fill_(3.0)
-    wrapper.after_weight_update()
-    assert torch.equal(packed, torch.full((2, 2), 6.0))
+    # any other error is this rank's refusal too, for the agreement (a rank that raised alone would leave the others
+    # waiting in it)
+    broken = runner(None)
+    with pytest.raises(MonoUnsupported, match="weight-update audit failed"):
+        broken._audit_agreed(None)

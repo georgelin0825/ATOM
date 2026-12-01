@@ -77,6 +77,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes, plain_
 from atom.models.deepseek_v41.mono.kernels.token_par import own_rows
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
+from atom.models.deepseek_v41.mono.weight_refresh import draft_of
 from atom.models.deepseek_v41.mono.weights import bind_model
 from atom.mono.lm_head import kernel as lk
 from atom.mono.plan.execution import BLOCKS
@@ -174,15 +175,6 @@ class RowsBuild:
 _FEEDS_INDEX = (AttentionMode.FULL, AttentionMode.REINDEX)
 
 
-def _draft_of(drafter):
-    """The draft model under a proposer (None: no drafter), unwrapped from the
-    mono draft's routing wrapper (``MonoDraftModel.model``)."""
-    if drafter is None:
-        return None
-    draft = drafter.model
-    return getattr(draft, "model", draft)
-
-
 def f32_bits(x: float) -> int:
     """``x`` rounded to fp32, as the int32 of its bits (a kernel's Int32 arg)."""
     return struct.unpack("<i", struct.pack("<f", x))[0]
@@ -276,8 +268,6 @@ class V41MonoDecodeRunner:
         self.outputs, self.sampling = outputs, sampling
         self.draft_context = draft_context
         self.derived = derived
-        # the models whose parameters this runner reads (the audit's)
-        self._read_models = (model, _draft_of(drafter))
         # the indexer's widest bound: a ratio-1 layer sees every position. No
         # token's bound may exceed it (positions stay below max_model_len): its
         # selection would never reach a final level nor publish IRDY
@@ -338,16 +328,20 @@ class V41MonoDecodeRunner:
         refused = None
         try:
             self._audit()
-        except MonoUnsupported as why:
-            refused = why
+        except Exception as why:  # noqa: BLE001 - any error is this rank's refusal
+            # a rank that raised alone would leave the others in the agreement
+            refused = (
+                why
+                if isinstance(why, MonoUnsupported)
+                else MonoUnsupported(f"weight-update audit failed: {why!r}")
+            )
         if not group_agree(refused is None, group):
             raise refused or MonoUnsupported(
                 "another TP rank's weight-update audit refused mono"
             )
 
     def _audit(self) -> None:
-        params = [p for m in self._read_models if m is not None for p in m.parameters()]
-        self.derived.audit(self.audit_path, self.weight_pointers(), params)
+        self.derived.audit(self.audit_path, self.weight_pointers())
 
     def weight_pointers(self) -> dict[str, torch.Tensor]:
         """Every weight a launch of this runner is handed, by name (the
@@ -475,7 +469,7 @@ class V41MonoDecodeRunner:
             self.engram = MonoEngram.bind(model, self.tp, self.max_rows, dev)
             if self.draft_context:
                 self.draft_ctx = MonoDraftContext.bind(
-                    _draft_of(drafter), self.tp, self.max_rows, dev
+                    draft_of(drafter), self.tp, self.max_rows, dev
                 )
         self._allocate(model.config)
 

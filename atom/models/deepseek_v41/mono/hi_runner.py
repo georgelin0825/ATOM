@@ -151,17 +151,23 @@ HEAD_SEED = 0  # the sampling head's Philox seed
 
 
 @contextmanager
-def _pack_defaults():
-    """The torch defaults the hi runtime's packing and tables assume (float32, CPU): the install's, and a derived
-    weight's rebuild after a weight update (``HiLayers._register_packed``)."""
-    dtype, device = torch.get_default_dtype(), torch.get_default_device()
+def _pack_defaults(device: bool = True):
+    """The torch defaults the hi runtime's packing and tables assume (float32, CPU): the install's, which runs under
+    the runner's explicit default device; a derived weight's rebuild after a weight update
+    (``HiLayers._register_packed``, ``device`` False) switches the dtype only: the packers place every tensor
+    (``device=``), and serving runs with no default device installed, which restoring one would replace with an
+    explicit CPU one intercepting every torch call."""
+    dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float32)
-    torch.set_default_device("cpu")
+    if device:
+        default = torch.get_default_device()
+        torch.set_default_device("cpu")
     try:
         yield
     finally:
         torch.set_default_dtype(dtype)
-        torch.set_default_device(device)
+        if device:
+            torch.set_default_device(default)
 
 
 class HiLayers(HiDraft, HiPrograms):
@@ -318,7 +324,9 @@ class HiLayers(HiDraft, HiPrograms):
         self.tables, self._packed = {}, []
         # every weight pointer the programs are handed, by set (``audit_weights``); what is packed, not read in place,
         # registered as derived weights rebuilt in place after a weight update (``_register_packed``)
-        self.derived = DerivedWeights() if derived is None else derived
+        self.derived = (
+            DerivedWeights(models=(model, draft)) if derived is None else derived
+        )
         self._in_params = ParameterStorage(model, draft)
         self._weight_sets: list[tuple[str, dict]] = []
         nbytes = 0
@@ -415,7 +423,7 @@ class HiLayers(HiDraft, HiPrograms):
             return
 
         def rebuild():
-            with _pack_defaults():
+            with _pack_defaults(device=False):
                 fresh = repack()
                 for key, dest in dests.items():
                     new = fresh[key]
@@ -426,19 +434,14 @@ class HiLayers(HiDraft, HiPrograms):
 
         self.derived.register(name, sources, dests, rebuild)
 
-    def audit_weights(self, model, draft) -> None:
-        """The weight-update audit (``derived.DerivedWeights.audit``) of every weight pointer the programs are handed
-        (the packed and aliased sets, the Markov tables), against the target's and the draft's parameters, and of the
-        block draft's noise row (``bind_draft``); raises ``MonoUnsupported`` where it fails under a runner that takes
-        weight updates (``derived.strict``)."""
+    def audit_weights(self, draft) -> None:
+        """The weight-update audit (``weight_refresh.DerivedWeights.audit``) of the weight sets the programs are
+        handed (the packed and aliased sets, the Markov tables): each tensor in a parameter's storage or registered
+        with the packer that re-derives it, every registered entry's sources in the target's and the draft's
+        parameters; raises ``MonoUnsupported`` where it fails under a runner that takes weight updates
+        (``derived.strict``). (The block draft's noise row is the draft's ``_noise_row``, refreshed in place with
+        ATOM's other copies: ``weight_refresh.refresh_model_copies``.)"""
         path = "V4.1 mono hi"
-        if self.dr_noise_cached:
-            self.derived.refuse(
-                path,
-                "the block draft's noise row is the draft's cached _noise_row (no peer "
-                "embedding), which an in-place weight update of the embedding does not reach",
-            )
-            return
         weights = {
             f"{name} {key}": t
             for name, ws in self._weight_sets
@@ -447,8 +450,7 @@ class HiLayers(HiDraft, HiPrograms):
         markov = draft.mtp[-1].markov_head
         weights["draft markov w1"] = markov.markov_w1.weight
         weights["draft markov w2"] = markov.markov_w2.weight
-        params = [p for m in (model, draft) for p in m.parameters()]
-        self.derived.audit(path, weights, params)
+        self.derived.audit(path, weights)
 
     def _io(self, i: int) -> dict:
         """Layer i's non-weight pointers (module docstring)."""

@@ -33,9 +33,6 @@ MAX_REQUESTS = 8
 # a token's keys at most: the window and the selection (128 + 512), every key's
 # value slice in a merge task's LDS at once (``kernels.attention``)
 ATTENTION_KEYS_MAX = 640
-# the shared refusal of a runner that takes rollout weight updates
-# (``deployment.common_refusals``), which V4.1 answers at bind instead
-WEIGHT_UPDATE_REFUSAL = "rollout weight updates"
 # (top-k, candidate blocks, rows a block, index heads, index head dim)
 INDEXER_SHAPE = (ip.TOPK, ip.TOPK_BLOCKS, ip.BLOCK_ROWS, ip.HEADS, ip.DIM)
 
@@ -52,11 +49,9 @@ def config_refusal(atom_config) -> str | None:
     # updates: the mono path registers what it derives from the weights and
     # audits its weight pointers at bind (``weight_refresh``), so such a runner
     # is refused there, by a path whose audit fails, not here
-    checks += [
-        c
-        for c in common_refusals(atom_config, Dims, SUPPORTED_TP, SUPPORTED_DPA)
-        if not (isinstance(c[1], str) and c[1].startswith(WEIGHT_UPDATE_REFUSAL))
-    ] + [
+    checks += common_refusals(
+        atom_config, Dims, SUPPORTED_TP, SUPPORTED_DPA, refuse_weight_updates=False
+    ) + [
         # the kernels read the native 32x32 FP8 dense weights
         (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
         (
@@ -120,7 +115,8 @@ def config_refusal(atom_config) -> str | None:
             ),
             (
                 "rollout weight updates without sleep_keeps_memory_resident "
-                "(a sleep would move the weights and the KV pool mono binds)"
+                "and CUDA graphs (enforce_eager off): a sleep would move the "
+                "weights and the KV pool mono binds"
             ),
         ),
     ]

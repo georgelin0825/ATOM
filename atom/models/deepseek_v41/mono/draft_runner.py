@@ -53,7 +53,6 @@ class DraftMonoRunner(V41MonoDecodeRunner):
 
     def __init__(self, draft, derived=None) -> None:
         self.derived = derived
-        self._read_models = (draft,)
         config = draft.config
         self.width = draft.block_size
         self.max_rows = self.width * MAX_REQUESTS
@@ -178,19 +177,6 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             # the draft head's weights by name (``_bind_head``)
             out.update(self.head_weights)
         return out
-
-    def _audit(self) -> None:
-        if self.embed_peer is None:
-            # the block's noise rows: ``build_block_state`` of the draft's
-            # ``_noise_embedding()``, a row it caches once, not the embedding
-            self.derived.refuse(
-                self.audit_path,
-                "the block's noise rows come from the draft's cached "
-                "_noise_row (no peer embedding), which an in-place weight "
-                "update of the embedding does not reach",
-            )
-            return
-        super()._audit()
 
     def head(self, anchor_ids):
         """After ``backbone``: the block's ids [B, width], each position's

@@ -19,7 +19,6 @@ from atom.models.deepseek_v41.mono import hi_bridge as ml
 from atom.models.deepseek_v41.mono import hi_weights as hw
 from atom.models.deepseek_v41.mono.hi_compose import _DraftLaunch
 from atom.models.deepseek_v41.mono.hi_gate import log_once
-from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
 
@@ -136,49 +135,9 @@ class HiDraft:
 
     def bind_draft(self, drafter) -> None:
         """The DSpark proposer (``install_mono_decode``): the draft's context layers (their window rings; their count
-        and the norms' eps checked at install, ``hi_runner.check``) and where the block draft reads the noise token's
-        embedding row: in place, from its owner rank's vocab shard (``PeerEmbedding``, the mapping DSpark's own draft
-        reads; collective: every rank binds it here), so an in-place weight update of the embedding reaches it. Where
-        the shards are not mapped, the draft's cached ``_noise_row`` (bound on the first draft step), a copy an update
-        does not reach (``dr_noise_cached``: the weight-update audit's refusal)."""
-        from atom.model_ops.embed_head import VocabParallelEmbedding
-        from atom.model_ops.peer_embedding import shared_peer_embedding
-
+        and the norms' eps checked at install, ``hi_runner.check``)."""
         self.cx_drafter = drafter
         self.cx_layers = [int(a.spec.layer_id) for a in drafter.model.context_layers]
-        draft = drafter.model
-        embed, token = draft.embed, int(draft.config.dspark_noise_token_id)
-        self.dr_noise, self.dr_noise_cached = None, True
-        if (
-            isinstance(embed, VocabParallelEmbedding)
-            and embed.tp_size > 1
-            and embed.weight.dtype == torch.bfloat16
-        ):
-            from aiter.dist.parallel_state import get_tp_group
-
-            try:
-                peer = shared_peer_embedding(embed, get_tp_group().cpu_group)
-            except MonoUnsupported as why:
-                logger.warning(
-                    "V4.1 mono hi draft: noise row from the draft's cache: %s", why
-                )
-            else:
-                owner = token // peer.rows_per_rank
-                if 0 <= owner < peer.ranks:
-                    local = token - owner * peer.rows_per_rank
-                    self.dr_noise = (peer.view.addresses, owner, local * peer.dim)
-                    self.dr_noise_cached = False
-
-    def _noise_source(self) -> tuple:
-        """(the int64 addresses of the shards the noise row lies in, its shard, its element offset) for
-        ``_draft_begin_kernel``: its owner's vocab shard (``bind_draft``), else the draft's cached row (bound here, on
-        the first draft step: eager, a graph's warmup)."""
-        if self.dr_noise is None:
-            row = self.cx_drafter.model._noise_embedding()
-            self._dr_noise_row = row  # (kept alive with its address)
-            addr = torch.tensor([row.data_ptr()], dtype=torch.int64, device=row.device)
-            self.dr_noise = (addr, 0, 0)
-        return self.dr_noise
 
     def _ctx_taps(self) -> list | None:
         """ATOM's aux buffers of the tapped layers (the draft's ``dspark_target_layer_ids`` order; bound from the
@@ -509,15 +468,14 @@ class HiDraft:
         return 1 <= requests <= self.dr_bmax and width == self.dr_width
 
     def draft_run(
-        self, cache, anchor_ids, anchor_rows, anchor_positions, slots
+        self, cache, anchor_ids, anchor_rows, anchor_positions, slots, noise_row
     ) -> None:
         """The block draft on the hi path (inside the draft graph's capture) by the plan of its request count
         (``_draft_plan``): each request's block streams and first position (``_draft_begin_kernel``, its anchor's
         embedding row, with the launch-tag bump), then stages 0-2 and the head(s); request b's ids land in
         ``mk_ids[b]``. ``anchor_ids`` / ``anchor_positions`` / ``slots``: a row a request; ``anchor_rows``: their
-        embedding rows (ATOM's lookup); the noise token's row from its owner's shard (``bind_draft``).
+        embedding rows (ATOM's lookup).
         """
-        shards, owner, offset = self._noise_source()
         requests = int(anchor_ids.numel())
         self.dr_requests = requests
         self.cx_captured |= torch.cuda.is_current_stream_capturing()
@@ -542,8 +500,8 @@ class HiDraft:
                     cache, ids[b : b + 1], sl[b : b + 1], self.mk_ids[b]
                 )
                 ml._draft_begin_kernel[(W, triton.cdiv(Hd, 1024))](
-                    anchor_rows[b], shards, owner, offset, self.dr_h_in, apos[b : b + 1], self.dr_pos, self.dr_step,
-                    Hd, self.draft_max_pos, NHC=HC, BLOCK=1024,
+                    anchor_rows[b], noise_row, self.dr_h_in, apos[b : b + 1], self.dr_pos, self.dr_step, Hd,
+                    self.draft_max_pos, NHC=HC, BLOCK=1024,
                 )  # fmt: skip
                 launches(plan.launches, tables)
             return
@@ -551,7 +509,7 @@ class HiDraft:
         # request b's streams (rows b W ..) and first position; one tag bump a draft
         for b in range(requests):
             ml._draft_begin_kernel[(W, triton.cdiv(Hd, 1024))](
-                anchor_rows[b], shards, owner, offset, self.dr_h_in[b * W :], apos[b : b + 1], self.dr_pos[b:],
-                self.dr_step, Hd, self.draft_max_pos, NHC=HC, BLOCK=1024, BUMP=int(b == 0),
+                anchor_rows[b], noise_row, self.dr_h_in[b * W :], apos[b : b + 1], self.dr_pos[b:], self.dr_step, Hd,
+                self.draft_max_pos, NHC=HC, BLOCK=1024, BUMP=int(b == 0),
             )  # fmt: skip
         launches(plan.launches, tables)

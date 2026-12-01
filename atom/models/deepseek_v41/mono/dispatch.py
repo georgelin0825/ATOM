@@ -34,7 +34,11 @@ from atom.models.deepseek_v41.mono.config import (
 )
 from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner
 from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
-from atom.models.deepseek_v41.mono.weight_refresh import DerivedWeights
+from atom.models.deepseek_v41.mono.weight_refresh import (
+    DerivedWeights,
+    draft_of,
+    refresh_model_copies,
+)
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import _takes_weight_updates, dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
@@ -118,7 +122,11 @@ class MonoDecodeModel(nn.Module):
         super().__init__()
         self.model = model
         self._drafter = drafter
-        self.mono_derived = DerivedWeights() if derived is None else derived
+        self.mono_derived = (
+            DerivedWeights(models=(model, draft_of(drafter)))
+            if derived is None
+            else derived
+        )
         # DP attention's ranks, 0 without it (``step_supported``)
         self._dp_ranks = dp_ranks
         # created on its first eligible step (``LazyRunner``); ``sampling``
@@ -150,15 +158,21 @@ class MonoDecodeModel(nn.Module):
 
     def after_weight_update(self) -> None:
         """Re-derive every derived weight in place, once an in-place weight
-        update has written (``weight_updater``): every address kept, so
-        captured graphs and hi's pointer tables stay valid."""
-        report = self.mono_derived.rebuild()
-        if report.rebuilt:
-            logger.info(
-                "V4.1 mono: %d derived weights rebuilt in place in %.1f ms",
-                len(report.rebuilt),
-                report.seconds * 1e3,
-            )
+        update has written (``weight_updater``), and ATOM's own copies of the
+        weights with them (``refresh_model_copies``): every address kept, so
+        captured graphs and hi's pointer tables stay valid. Under inference
+        mode: a destination built inside a forward is an inference tensor,
+        which takes in-place writes only there."""
+        with torch.inference_mode():
+            report = self.mono_derived.rebuild()
+            copies = refresh_model_copies(self.model, draft_of(self._drafter))
+        logger.info(
+            "V4.1 mono: %d derived weights rebuilt in place in %.1f ms; ATOM's "
+            "copies refreshed: %d",
+            len(report.rebuilt),
+            report.seconds * 1e3,
+            len(copies),
+        )
 
     def serves_step(self, rows: int, embeds: bool = False) -> bool:
         """Whether the mono kernels serve this forward's ``rows``-row step:
@@ -307,7 +321,10 @@ def install_mono_decode(
     # What every mono path here derives from the weights, and its audits: under
     # a runner that takes weight updates a path whose audit fails is refused
     # at its bind (``weight_refresh``)
-    derived = DerivedWeights(strict=_takes_weight_updates(atom_config))
+    derived = DerivedWeights(
+        strict=_takes_weight_updates(atom_config),
+        models=(model, None if drafter is None else drafter.model),
+    )
     # The decoder layers on the high-interactivity monokernels where they serve
     # this deployment (``hi_gate``: ATOM_DSV41_MONO_HI, "auto" by default); any
     # other takes ATOM's mono decode below, unchanged.
@@ -326,7 +343,7 @@ def install_mono_decode(
                 raise
             hi_gate.log_once(logging.INFO, "V4.1 mono hi off: %s", why)
             # nothing of the hook's is bound: neither its entries nor its audit
-            derived = DerivedWeights(strict=derived.strict)
+            derived = DerivedWeights(strict=derived.strict, models=derived.models)
     draft = None
     if drafter is not None and hasattr(drafter.model, "block_backbone"):
         draft = drafter.model = MonoDraftModel(drafter.model, dp_ranks, derived)

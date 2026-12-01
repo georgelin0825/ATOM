@@ -178,6 +178,7 @@ class HiDraftModel(MonoDraftModel):
                 self.model.embed(input_ids.view(-1)),
                 positions,
                 metadata.state_slot_out[:requests],
+                self.model._noise_embedding(),
             )
             return _HI_DRAFT
         return super().block_backbone(input_ids, positions, num_draft)
@@ -213,7 +214,8 @@ def install_hi(
     group (``consensus.tp_uniform_local_validation``): every rank builds, or every rank raises ``MonoUnsupported``
     naming the ranks that refused (``dispatch.install_mono_decode`` falls back under "auto") with nothing built, the
     draft model left as it was. ``derived``: the deployment's derived weights (``weight_refresh``): the
-    hook's packed weights registered into it, its weight-update audit (agreed) the install's last refusal.
+    hook's packed weights registered into it. Its weight-update audit (agreed) is the install's last refusal, made
+    once the hook is built: the draft model is restored, the hook's buffers left to the collector.
     """
     group, world, rank = _tp()
     draft = drafter.model
@@ -260,9 +262,14 @@ def _install_hi(
     group, world, _ = _tp()
     refused = None
     try:
-        hook.audit_weights(model, draft)
-    except MonoUnsupported as error:
-        refused = error
+        hook.audit_weights(draft)
+    except Exception as error:  # noqa: BLE001 - any error is this rank's refusal
+        # a rank that raised alone would leave the others in the agreement
+        refused = (
+            error
+            if isinstance(error, MonoUnsupported)
+            else MonoUnsupported(f"weight-update audit failed: {error!r}")
+        )
     tp_uniform_local_validation(
         refused, group=group, world_size=world, context="weight-update audit"
     )

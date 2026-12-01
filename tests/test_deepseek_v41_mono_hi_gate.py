@@ -527,7 +527,7 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
                 eng={},
                 bind_draft=lambda d: log.append("bind_draft"),
                 # the weight-update audit of what the hook bound
-                audit_weights=lambda model, draft: log.append("audit"),
+                audit_weights=lambda draft: log.append("audit"),
                 derived=None,
             )
 
@@ -754,3 +754,79 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         )
         assert shared.startswith("rollout weight updates")
         assert gfx1250.config_refusal(config, dims).startswith("rollout weight updates")
+
+
+# ---- the rollout sync through V4.1's routing wrapper
+
+
+def _updater(model):
+    import torch
+    from conftest import atom_config_double
+
+    from atom.rollout.weight_updater import WeightUpdaterMixin
+    from atom.utils.selector import Family
+
+    class _Updater(WeightUpdaterMixin):
+        device = torch.device("cpu")
+        label = "test"
+        rank = 0
+        world_size = 1
+        config = atom_config_double()
+        attn_family = Family.MHA
+
+        def clear_kv_cache(self):
+            pass
+
+    updater = _Updater()
+    updater._init_weight_updater()
+    updater.model = model
+    return updater
+
+
+def _block_model():
+    import torch
+    from torch import nn
+
+    model = nn.Module()
+    model.block = nn.Module()
+    model.block.w = nn.Parameter(
+        torch.arange(32, dtype=torch.float32).view(4, 8), False
+    )
+    return model
+
+
+def test_the_rollout_sync_rebuilds_through_the_v41_wrapper(dispatch_module):
+    """The rollout sync (``weight_updater``) through V4.1's own routing wrapper (``MonoDecodeModel``): the parameters
+    under the model's names (``_orig_mod``), and once the sync has written, the wrapper's ``after_weight_update()``:
+    every derived weight rebuilt in place."""
+    import torch
+
+    model = _block_model()
+    derived = dispatch_module.DerivedWeights(models=(model,))
+    packed = (model.block.w.detach().t() * 2).contiguous()
+    derived.register(
+        "packed w",
+        (model.block.w,),
+        {"w.p": packed},
+        lambda: packed.copy_(model.block.w.detach().t() * 2),
+    )
+    wrapper = dispatch_module.MonoDecodeModel(
+        model, None, 1024, False, 0, None, None, derived=derived
+    )
+    updater = _updater(wrapper)
+    assert updater._sync_target_model() is model
+    assert "block.w" in updater._get_param_to_module_mapping()
+    address = packed.data_ptr()
+
+    updater.update_weights([("block.w", torch.full((4, 8), 5.0))])
+
+    assert packed.data_ptr() == address
+    assert torch.equal(packed, torch.full((8, 4), 10.0))
+
+
+def test_a_model_without_mono_takes_the_sync_unchanged():
+    import torch
+
+    model = _block_model()
+    _updater(model).update_weights([("block.w", torch.zeros(4, 8))])
+    assert torch.equal(model.block.w, torch.zeros(4, 8))
