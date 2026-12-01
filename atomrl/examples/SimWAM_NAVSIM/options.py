@@ -12,8 +12,8 @@ file, which only needs the keys it changes (``configs/optimizations_bitexact.yam
   ``SIMWAM_GRPO_<KEY>`` override.
 
 Overrides, applied after the file: ``SIMWAM_GRPO_<KEY>`` sets ``simwam.<key>``, and ``LUMEN_ENABLE``
-(comma-separated) sets which Lumen patches run (``hf_attn_mask_fallback`` keeps the file's value
-unless it is listed). The resolved switches are logged once.
+(comma-separated) sets which Lumen patches run (the modifiers, ``hf_attn_mask_fallback`` and
+``sdpa_aiter_backward*``, keep the file's value unless listed). The resolved switches are logged once.
 """
 
 from __future__ import annotations
@@ -27,9 +27,19 @@ logger = logging.getLogger(__name__)
 _OFF = {"", "0", "false", "none", "off"}
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "optimizations.yaml"
 ENV_PREFIX = "SIMWAM_GRPO_"
-# LUMEN_ENABLE selects these; hf_attn_mask_fallback modifies hf_attn_patch
-LUMEN_PATCHES = ("hf_attn_patch", "aiter_conv")
-LUMEN_FLAGS = LUMEN_PATCHES + ("hf_attn_mask_fallback",)
+# LUMEN_ENABLE selects these; the modifiers keep the file's value unless listed
+LUMEN_PATCHES = (
+    "hf_attn_patch",
+    "aiter_conv",
+    "sdpa_drop_true_masks",
+    "aiter_layernorm",
+)
+LUMEN_MODIFIERS = (
+    "hf_attn_mask_fallback",
+    "sdpa_aiter_backward",
+    "sdpa_aiter_backward_deterministic",
+)
+LUMEN_FLAGS = LUMEN_PATCHES + LUMEN_MODIFIERS
 
 _RESOLVED = {}
 

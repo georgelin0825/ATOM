@@ -7,12 +7,14 @@
 
 lumen:
   aiter_conv: false
+  sdpa_drop_true_masks: false
+  sdpa_aiter_backward: false
+  sdpa_aiter_backward_deterministic: false
+  aiter_layernorm: false
 
 simwam:
-  drop_masks: false
   batched_gemm: false
   batched_logp_nograd: false
   prefill_graph: false
   xattn_kv: false
   aiter_rmsnorm: false
-  aiter_layernorm: false

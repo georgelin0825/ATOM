@@ -52,6 +52,9 @@ NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_pdm_score_below0
 | `hf_attn_patch` | on | SDPA through Lumen attention. Off sends everything to torch SDPA, which changes the log-probs. |
 | `hf_attn_mask_fallback` | on | Bool keep-masks become additive biases; masked calls that need a gradient stay on torch (Lumen's backward does not apply the bias). Without it every step logs `gnorm=inf`. |
 | `aiter_conv` | on | VAE `nn.Conv2d` / `nn.Conv3d` on AITER's Triton convolutions. Not bit-identical. |
+| `sdpa_drop_true_masks` | on | SDPA without the masks this example declares all True (checked per condition and per prefill, `hf_patch.sdpa_masks_all_true`), so torch takes its flash path in rollout and training. Applied after `lean_attn`, which it wraps. Not bit-identical. |
+| `sdpa_aiter_backward` | on | Those calls, when grad-enabled: torch's flash forward, AITER's flash-attention backward (`sdpa_aiter_backward_deterministic`). |
+| `aiter_layernorm` | on | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`. Not bit-identical. |
 
 ### `simwam`, bit-identical
 
@@ -77,20 +80,17 @@ With `optimizations_bitexact.yaml` a run is bit-identical to the same run with e
 
 ### `simwam`, faster, not bit-identical
 
-On by default, off in `optimizations_bitexact.yaml`. With them the rollout's log-probs equal the first inner update's bit for bit.
+On by default, off in `optimizations_bitexact.yaml` (with `sdpa_drop_true_masks`, `sdpa_aiter_backward` and `aiter_layernorm`). With them the rollout's log-probs equal the first inner update's bit for bit.
 
 | Key | What it does |
 |---|---|
-| `drop_masks` | SDPA without the all-True masks (checked per condition and per prefill), so torch takes its flash path in rollout and training. |
-| `aiter_attn_bwd` | Grad-enabled maskless calls: torch's flash forward, AITER's flash-attention backward (`aiter_attn_bwd_deterministic`). |
 | `batched_gemm` | One GEMM over all batched steps instead of one per step. |
 | `batched_logp_nograd` | The rollout's log-probs are batched the same way. Keep it with `batched_gemm`. |
-| `aiter_rmsnorm` | SimWAM `RMSNorm` on AITER's CK `rms_norm`; fp32 formula backward. |
-| `aiter_layernorm` | Affine `nn.LayerNorm` on AITER's Triton `layer_norm`. |
+| `aiter_rmsnorm` | SimWAM `RMSNorm` (width 3072) on AITER's CK `rms_norm` through Lumen's `patch_rmsnorm_class`; fp32 formula backward. |
 | `prefill_graph` | The frozen video prefill replays a CUDA graph. |
 | `xattn_kv` | Cross-attention K/V of the context once per condition (+0.76 GB per rank). |
 
-Lumen-RL, 4 GPUs, 60 steps, adding one switch at a time: 810 ms; `drop_masks` 748; `batched_gemm` 625.5; `batched_logp_nograd` 606; `aiter_rmsnorm` 563.5. On 2 GPUs: `prefill_graph` -4.2%, `aiter_attn_bwd` -8.5%, `xattn_kv` -8.9% of the GPU phases.
+Lumen-RL, 4 GPUs, 60 steps, adding one switch at a time: 810 ms; `sdpa_drop_true_masks` 748; `batched_gemm` 625.5; `batched_logp_nograd` 606; `aiter_rmsnorm` 563.5. On 2 GPUs: `prefill_graph` -4.2%, `sdpa_aiter_backward` -8.5%, `xattn_kv` -8.9% of the GPU phases.
 
 ## Reference numbers (Lumen-RL, not yet re-measured on this image)
 
@@ -117,7 +117,7 @@ python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
 ## Differences from Lumen-RL
 
 - **Layout:** SimWAM is pinned and cloned by `setup_env.sh` (the FlowGRPO pattern); Lumen is the in-tree `atomrl.lumen`.
-- **Lumen fixes:** the mask fallback of `hf_attn_patch` (behind `hf_attn_mask_fallback`, off by default in `LumenConfig`) and capture-safe unit scales in the attention dispatcher are in `atomrl.lumen`.
+- **In `atomrl.lumen`, off by default:** the mask fallback of `hf_attn_patch` (`hf_attn_mask_fallback`), capture-safe unit scales in the attention dispatcher, `sdpa_drop_true_masks` / `sdpa_aiter_backward`, `aiter_layernorm`, and `patch_rmsnorm_class`.
 - **Switches:** YAML instead of about 40 environment variables. Dropped: `AITER_FMHA_GRAD`, `COMPILE_RMSNORM`, `FUSED_MODULATE`, `LORA_ADDMM`, `NUMA_AFFINITY`, `PREFILL_NOCOPY`, `CAPTURE_OPLOG`, `BATCHED_LOGP_VERIFY`, `BATCHED_CHUNK`, `LEAN_ATTN=loop`, `XATTN_GROUPED=1`, `TRAIN_GRAPH_WARMUP` (fixed at 3), `PDM_PREFETCH=rollout` and `MANUAL_DP_GRAD_AVG=fp32` (all off by default or diagnostic), and the bit-identical `KV_SLOT_SHARED_NOGRAD`, `KV_SLOT_STEP_SHARED`, `EXPAND_VIEW`, `VIS_BACKGROUND` and `EVAL_EMPTY_CACHE`.
 - **Not ported:** `lumen_linear`'s LoRA GEMM hook and the DeepSpeed overflow-check patch. The switches that need unmerged AITER kernels come separately.
 

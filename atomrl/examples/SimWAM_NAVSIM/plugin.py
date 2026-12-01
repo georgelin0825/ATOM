@@ -32,7 +32,14 @@ def _switch(key: str) -> bool:
 
 
 _PATCHES = ("hf_attn_patch", "aiter_conv")
-# applied by this plugin, not by LumenConfig
+# lumen flags that other patches apply, at their own point of the install order
+_APPLIED_ELSEWHERE = (
+    "hf_attn_mask_fallback",
+    "sdpa_drop_true_masks",
+    "sdpa_aiter_backward",
+    "sdpa_aiter_backward_deterministic",
+    "aiter_layernorm",
+)
 
 
 def install_grpo_hook() -> None:
@@ -291,7 +298,8 @@ def install_lean_lumen_attention() -> None:
     )
 
 
-_DROP = {"on": False}
+# the prefill graph's mask flag, read by install_drop_true_masks while it captures
+_DROP = {}
 
 
 def _masks_all_true(cond) -> bool:
@@ -311,116 +319,38 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 
 
 def install_drop_true_masks() -> None:
-    """Call SDPA without the attention masks when they are all True.
+    """Declare the all-True masks to Lumen's ``sdpa_drop_true_masks``, which then calls SDPA without them.
 
     Here every mask of the action expert and the video prefill is all True (one-frame condition,
-    NAVSIM text mask set to ones). Without a bool mask torch takes its flash path for rollout and
-    training alike. Checked once per condition and per prefill, outside any CUDA graph; a False
-    entry keeps the masked path. Not bit-identical. ``drop_masks``; with ``aiter_attn_bwd`` the
-    grad-enabled calls keep torch's flash forward and run aiter's flash-attention backward
-    (``aiter_attn_bwd_deterministic``).
+    NAVSIM text mask set to ones). Checked once per condition and per prefill, outside any CUDA
+    graph; ``action_velocity`` and the prefill run inside ``hf_patch.sdpa_masks_all_true(flag)``.
+    The Lumen switch is applied here, after the lean attention, so it wraps it. ``lumen``
+    section: ``sdpa_drop_true_masks``, ``sdpa_aiter_backward`` and its ``_deterministic``.
     """
-    if not options.on("drop_masks"):
+    flags = options.load()["lumen"]
+    if "sdpa_drop_true_masks" not in flags:
         return
     import torch
-    import torch.nn.functional as F
+    from atomrl.lumen.ops.attention.hf_patch import sdpa_masks_all_true
     from simwam.models.wan22.mot import MoT
     from simwam.models.wan22.simwam_grpo import ActionGRPOMixin
 
     if getattr(ActionGRPOMixin.action_velocity, "_drop_masks", False):
         return
-    torch_sdpa = torch._C._nn.scaled_dot_product_attention
-    stats = {"dropped": 0, "masked": 0}
-    _switch("aiter_attn_bwd")
-    attn_det = options.on("aiter_attn_bwd_deterministic")
-
-    class _FlashAiterBwd(torch.autograd.Function):
-        # forward: the op torch's SDPA runs for these calls (its flash path; the rollout's no-grad calls run the
-        # same kernel), keeping its log-sum-exp; backward: aiter's flash-attention backward on those tensors
-        @staticmethod
-        def forward(ctx, q, k, v, scale):
-            r = torch.ops.aten._scaled_dot_product_flash_attention(
-                q, k, v, 0.0, False, False, scale=scale
-            )
-            out, lse = r[0], r[1]
-            ctx.save_for_backward(q, k, v, out, lse)
-            ctx.scale = scale
-            return out
-
-        @staticmethod
-        def backward(ctx, dout):
-            from aiter.ops import mha
-
-            q, k, v, out, lse = ctx.saved_tensors
-            t = lambda x: x.transpose(1, 2)  # aiter takes [B, S, H, D]
-            dq = torch.empty(t(q).shape, dtype=q.dtype, device=q.device)
-            dk = torch.empty(t(k).shape, dtype=k.dtype, device=k.device)
-            dv = torch.empty(t(v).shape, dtype=v.dtype, device=v.device)
-            mha._flash_attn_backward(
-                t(dout),
-                t(q),
-                t(k),
-                t(v),
-                t(out),
-                lse,
-                dq,
-                dk,
-                dv,
-                None,
-                0.0,
-                ctx.scale,
-                False,
-                -1,
-                -1,
-                None,
-                None,
-                attn_det,
-            )
-            return t(dq), t(dk), t(dv), None
-
-    def aiter_bwd_sdpa(query, key, value, args, kwargs):
-        # SDPA's positional order after attn_mask: dropout_p, is_causal, scale
-        opts = dict(zip(("dropout_p", "is_causal", "scale"), args))
-        opts.update(kwargs)
-        if (
-            set(opts) - {"dropout_p", "is_causal", "scale"}
-            or opts.get("dropout_p")
-            or opts.get("is_causal")
-            or not torch.is_grad_enabled()
-            or not (query.requires_grad or key.requires_grad or value.requires_grad)
-        ):
-            return None
-        stats["aiter_attn_bwd"] = stats.get("aiter_attn_bwd", 0) + 1
-        return _FlashAiterBwd.apply(
-            query, key, value, opts.get("scale") or query.shape[-1] ** (-0.5)
-        )
-
-    def wrap_sdpa(prev):
-        def sdpa(query, key, value, attn_mask=None, *args, **kwargs):
-            if _DROP["on"] and attn_mask is not None and attn_mask.dtype == torch.bool:
-                stats["dropped"] += 1
-                if _RT["aiter_attn_bwd"]:
-                    out = aiter_bwd_sdpa(query, key, value, args, kwargs)
-                    if out is not None:
-                        return out
-                return torch_sdpa(query, key, value, None, *args, **kwargs)
-            if attn_mask is not None:
-                stats["masked"] += 1
-            return prev(query, key, value, attn_mask, *args, **kwargs)
-
-        sdpa._drop_masks = True
-        return sdpa
-
     original_cfg = ActionGRPOMixin.configure_grpo
 
     def configure_grpo(self, grpo_cfg):
-        # after hf_attn_patch and the lean attention have replaced SDPA, so this runs first
         original_cfg(self, grpo_cfg)
-        if not getattr(F.scaled_dot_product_attention, "_drop_masks", False):
-            F.scaled_dot_product_attention = wrap_sdpa(F.scaled_dot_product_attention)
-            logger.info(
-                "all-True attention masks are dropped (torch SDPA without a mask)"
-            )
+        from atomrl.lumen.config import LumenConfig
+
+        LumenConfig(
+            scaling="none",
+            sdpa_drop_true_masks=True,
+            sdpa_aiter_backward="sdpa_aiter_backward" in flags,
+            sdpa_aiter_backward_deterministic=(
+                "sdpa_aiter_backward_deterministic" in flags
+            ),
+        ).enable(self)
 
     build = ActionGRPOMixin.build_action_condition
     expand = ActionGRPOMixin.expand_condition
@@ -445,14 +375,10 @@ def install_drop_true_masks() -> None:
                 if torch.cuda.is_current_stream_capturing()
                 else _masks_all_true(cond)
             )
-        previous = _DROP["on"]
-        _DROP["on"] = flag
-        try:
+        with sdpa_masks_all_true(flag):
             return velocity(
                 self, latents_action, timestep_action, cond, use_ref=use_ref
             )
-        finally:
-            _DROP["on"] = previous
 
     prefill = MoT.prefill_video_cache
 
@@ -464,15 +390,12 @@ def install_drop_true_masks() -> None:
         video_context_payload,
         video_attention_mask,
     ):
-        previous = _DROP["on"]
         if torch.cuda.is_current_stream_capturing():
             # install_prefill_graph checks the masks before capturing
-            _DROP["on"] = bool(_DROP.get("prefill_flag"))
+            flag = bool(_DROP.get("prefill_flag"))
         else:
-            _DROP["on"] = _prefill_masks_all_true(
-                video_context_payload, video_attention_mask
-            )
-        try:
+            flag = _prefill_masks_all_true(video_context_payload, video_attention_mask)
+        with sdpa_masks_all_true(flag):
             return prefill(
                 self,
                 video_tokens,
@@ -481,11 +404,8 @@ def install_drop_true_masks() -> None:
                 video_context_payload,
                 video_attention_mask,
             )
-        finally:
-            _DROP["on"] = previous
 
     action_velocity._drop_masks = True
-    _STATS["drop_masks"] = stats
     ActionGRPOMixin.configure_grpo = configure_grpo
     ActionGRPOMixin.build_action_condition = build_action_condition
     ActionGRPOMixin.expand_condition = expand_condition
@@ -1517,66 +1437,16 @@ def install_parallel_pdm_reward() -> None:
 
 
 def install_aiter_rmsnorm() -> None:
-    """SimWAM ``RMSNorm`` on AITER's CK ``rms_norm`` (bf16, width 3072).
+    """SimWAM ``RMSNorm`` (width 3072) on AITER's CK ``rms_norm`` through Lumen's ``patch_rmsnorm_class``.
 
-    Not bit-identical (no bf16 rounding before the weight multiply). The kernel has no backward:
-    grad-enabled calls compute the gradient from the RMSNorm formula in fp32. ``aiter_rmsnorm``.
+    Not bit-identical; the backward is the RMSNorm formula in fp32. ``aiter_rmsnorm``.
     """
     if not options.on("aiter_rmsnorm"):
         return
-    import torch
+    from atomrl.lumen.ops.normalization.class_routes import patch_rmsnorm_class
     from simwam.models.wan22 import wan_video_dit as wvd
 
-    if getattr(wvd.RMSNorm.forward, "_aiter", False):
-        return
-    previous = wvd.RMSNorm.forward
-    widths = {3072}
-    state = {"rms": None}
-
-    class _RMSNorm(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, weight, eps):
-            ctx.save_for_backward(x, weight)
-            ctx.eps = eps
-            return state["rms"](x, weight, eps)
-
-        @staticmethod
-        def backward(ctx, grad):
-            x, weight = ctx.saved_tensors
-            xf = x.float()
-            gw = grad.float() * weight.float()
-            r = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + ctx.eps)
-            dx = r * gw - xf * r.pow(3) * (gw * xf).mean(dim=-1, keepdim=True)
-            dw = None
-            if ctx.needs_input_grad[1]:
-                dw = (
-                    (grad.float() * xf * r)
-                    .reshape(-1, x.shape[-1])
-                    .sum(dim=0)
-                    .to(weight.dtype)
-                )
-            return dx.to(x.dtype), dw, None
-
-    def forward(self, x):
-        if (
-            x.dtype != torch.bfloat16
-            or self.weight.dtype != torch.bfloat16
-            or x.shape[-1] not in widths
-        ):
-            return previous(self, x)
-        if state["rms"] is None:
-            # imported on first use, after the trainer has set the device
-            from aiter.ops.rmsnorm import rms_norm
-
-            state["rms"] = rms_norm
-        x = x.contiguous()
-        if torch.is_grad_enabled() and (x.requires_grad or self.weight.requires_grad):
-            return _RMSNorm.apply(x, self.weight, float(self.eps))
-        return state["rms"](x, self.weight, float(self.eps))
-
-    forward._aiter = True
-    wvd.RMSNorm.forward = forward
-    logger.info("SimWAM RMSNorm runs on AITER's CK rms_norm")
+    patch_rmsnorm_class(wvd.RMSNorm, widths=(3072,))
 
 
 def install_fused_lora_add() -> None:
@@ -1613,48 +1483,15 @@ def install_fused_lora_add() -> None:
 
 
 def install_aiter_layernorm() -> None:
-    """Affine ``nn.LayerNorm`` (bf16, GPU) on aiter's Triton ``layer_norm``, forward and backward.
+    """Lumen's ``aiter_layernorm`` route (``lumen`` section), installed with the other patches.
 
-    In the DiT blocks this is the cross-attention input norm. Not bit-identical to torch.
-    ``aiter_layernorm``.
+    Affine ``nn.LayerNorm`` (the cross-attention input norm) on AITER's Triton ``layer_norm``.
     """
-    if not _switch("aiter_layernorm"):
+    if "aiter_layernorm" not in options.load()["lumen"]:
         return
-    import torch
-    from torch import nn
+    from atomrl.lumen.ops.normalization.class_routes import patch_torch_layernorm
 
-    if getattr(nn.LayerNorm.forward, "_aiter", False):
-        return
-    previous = nn.LayerNorm.forward
-    state = {"fn": None}
-    stats = {"aiter": 0, "torch": 0}
-
-    def forward(self, x):
-        w, b = self.weight, self.bias
-        if (
-            w is not None
-            and b is not None
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
-            and w.dtype == x.dtype
-            and b.dtype == x.dtype
-            and len(self.normalized_shape) == 1
-            and x.shape[-1] == w.shape[0]
-        ):
-            if state["fn"] is None:
-                from aiter.ops.triton.normalization.norm import layer_norm
-
-                state["fn"] = layer_norm
-            stats["aiter"] += 1
-            n = x.shape[-1]
-            return state["fn"](x.reshape(-1, n), w, b, self.eps).view(x.shape)
-        stats["torch"] += 1
-        return previous(self, x)
-
-    forward._aiter = True
-    _STATS["aiter_layernorm"] = stats
-    nn.LayerNorm.forward = forward
-    logger.info("nn.LayerNorm with weights runs aiter's Triton layer_norm")
+    patch_torch_layernorm()
 
 
 def install_overlap_reward_logprobs() -> None:
@@ -1875,7 +1712,7 @@ def enable_lumen(model, spec: str):
     fallback = "hf_attn_mask_fallback" in requested
     applied = []
     for key in requested:
-        if key == "hf_attn_mask_fallback":
+        if key in _APPLIED_ELSEWHERE:
             continue
         if key == "lumen_linear":
             # LumenConfig binds its GEMM on each nn.Linear instance, which bypasses the

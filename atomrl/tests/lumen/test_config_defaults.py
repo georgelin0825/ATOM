@@ -56,7 +56,13 @@ EXISTING_DEFAULTS = {
     "use_8bit_adam": False,
 }
 
-NEW_SWITCHES = ("hf_attn_mask_fallback",)
+NEW_SWITCHES = (
+    "hf_attn_mask_fallback",
+    "sdpa_drop_true_masks",
+    "sdpa_aiter_backward",
+    "sdpa_aiter_backward_deterministic",
+    "aiter_layernorm",
+)
 
 
 def _defaults():

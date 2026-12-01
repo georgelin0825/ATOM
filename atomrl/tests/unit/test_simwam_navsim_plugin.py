@@ -15,14 +15,21 @@ CONFIGS = Path(options.__file__).resolve().parent / "configs"
 BITEXACT = CONFIGS / "optimizations_bitexact.yaml"
 # switches whose results differ from the unpatched run
 NOT_BITEXACT = (
-    "drop_masks",
     "batched_gemm",
     "batched_logp_nograd",
     "prefill_graph",
     "xattn_kv",
     "aiter_rmsnorm",
-    "aiter_layernorm",
 )
+ALL_LUMEN = [
+    "hf_attn_patch",
+    "aiter_conv",
+    "sdpa_drop_true_masks",
+    "aiter_layernorm",
+    "hf_attn_mask_fallback",
+    "sdpa_aiter_backward",
+    "sdpa_aiter_backward_deterministic",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +47,7 @@ def _resolve(overlay=None, environ=None):
 
 def test_defaults():
     out = _resolve()
-    assert out["lumen"] == ["hf_attn_patch", "aiter_conv", "hf_attn_mask_fallback"]
+    assert out["lumen"] == ALL_LUMEN
     for key in NOT_BITEXACT:
         assert out["simwam"][key] == "1", key
     assert out["simwam"]["lora_seed"] == "42"
@@ -61,22 +68,25 @@ def test_bitexact_config_changes_only_the_not_bitexact_switches():
 def test_environment_overrides():
     out = _resolve(
         BITEXACT,
-        {"SIMWAM_GRPO_CUDA_GRAPH": "0", "SIMWAM_GRPO_DROP_MASKS": "On"},
+        {"SIMWAM_GRPO_CUDA_GRAPH": "0", "SIMWAM_GRPO_XATTN_KV": "On"},
     )
     assert out["simwam"]["cuda_graph"] == "0"
-    assert out["simwam"]["drop_masks"] == "on"
+    assert out["simwam"]["xattn_kv"] == "on"
     assert out["source"]["cuda_graph"] == "env"
     assert out["source"]["aiter_rmsnorm"] == "config"
 
 
 def test_lumen_enable_keeps_the_mask_fallback():
-    assert _resolve(environ={"LUMEN_ENABLE": "hf_attn_patch"})["lumen"] == [
-        "hf_attn_patch",
+    modifiers = [
         "hf_attn_mask_fallback",
+        "sdpa_aiter_backward",
+        "sdpa_aiter_backward_deterministic",
     ]
-    assert _resolve(environ={"LUMEN_ENABLE": "off"})["lumen"] == [
-        "hf_attn_mask_fallback"
-    ]
+    assert (
+        _resolve(environ={"LUMEN_ENABLE": "hf_attn_patch"})["lumen"]
+        == ["hf_attn_patch"] + modifiers
+    )
+    assert _resolve(environ={"LUMEN_ENABLE": "off"})["lumen"] == modifiers
 
 
 def test_unknown_switches_are_rejected(tmp_path):
@@ -90,7 +100,7 @@ def test_opt_config_and_env_are_read_once(monkeypatch):
     monkeypatch.setenv("OPT_CONFIG", str(BITEXACT))
     monkeypatch.setenv("SIMWAM_GRPO_PDM_WORKERS", "2")
     assert options.text("pdm_workers") == "2"
-    assert not options.on("drop_masks")
+    assert not options.on("xattn_kv")
     assert options.lumen_flags() == "hf_attn_patch,hf_attn_mask_fallback"
 
 
@@ -107,7 +117,13 @@ def test_lumen_linear_and_unknown_flags_are_ignored(caplog):
 
 def test_off_values_apply_nothing():
     model = torch.nn.Linear(4, 4)
-    for spec in ("", "0", "off", "none, false", "hf_attn_mask_fallback"):
+    for spec in (
+        "",
+        "0",
+        "off",
+        "none, false",
+        "hf_attn_mask_fallback,aiter_layernorm",
+    ):
         assert plugin.enable_lumen(model, spec) is model
 
 

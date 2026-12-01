@@ -11,6 +11,11 @@ lumen:
   # keep-masks as additive biases, masked grad-enabled calls on torch; without it every step logs gnorm=inf
   hf_attn_mask_fallback: true
   aiter_conv: true          # not bit-identical (Wan2.2 VAE convolutions)
+  # not bit-identical: all-True masks dropped, AITER attention backward, AITER LayerNorm
+  sdpa_drop_true_masks: true
+  sdpa_aiter_backward: true
+  sdpa_aiter_backward_deterministic: true
+  aiter_layernorm: true
 
 simwam:
   # bit-identical to the same run without them
@@ -34,12 +39,8 @@ simwam:
   train_graph_verify: false
   train_grad_flat: true
   # faster, not bit-identical
-  drop_masks: true
-  aiter_attn_bwd: true
-  aiter_attn_bwd_deterministic: true
   batched_gemm: true
   batched_logp_nograd: true
   prefill_graph: true
   xattn_kv: true
   aiter_rmsnorm: true
-  aiter_layernorm: true
