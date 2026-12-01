@@ -25,22 +25,14 @@ logger = logging.getLogger(__name__)
 class MasterAdamW:
     """fp32 master copy of the trainable parameters, averaged gradients and AdamW.
 
-    Mirrors what DeepSpeed ZeRO-1 (0.19.8, bf16, ``overlap_comm`` and ``contiguous_gradients``
-    off) does for this model, without partitioning: the bf16 gradients are flattened into one
-    fp32 buffer, all-reduced and averaged, the global norm is taken (and clipped only when the
-    trainer asked DeepSpeed to clip), AdamW steps the flat fp32 master and the result is
-    rounded back into the bf16 parameters in place.
-
-    With ``round_avg`` (the default) the averaged gradient is rounded to the parameter dtype
-    before the step and the norm is accumulated the way ZeRO-1 does it (fp64 norm per gradient
-    slice of each rank's partition, fp32 sum per partition, summed over partitions), so the
-    update and the reported norm match DeepSpeed bit for bit. DeepSpeed's ``allreduce_bucket``
-    writes the fp32-reduced gradient back into the bf16 gradient tensors.
-    ``manual_dp_grad_avg: fp32`` keeps the averaged gradient in fp32 instead
-    (slightly more precise, not bit-identical to DeepSpeed).
+    Mirrors DeepSpeed ZeRO-1 (0.19.8, bf16, ``overlap_comm`` and ``contiguous_gradients`` off)
+    without partitioning: one flat gradient buffer, all-reduced and averaged, rounded to the
+    parameter dtype as ZeRO-1's ``allreduce_bucket`` does; the norm is accumulated as ZeRO-1 does
+    (fp64 per slice of each rank's partition, fp32 per partition); AdamW steps the master, which is
+    rounded back into the bf16 parameters. Update and norm match DeepSpeed bit for bit.
     """
 
-    def __init__(self, shell, clip, round_avg=True):
+    def __init__(self, shell, clip):
         import torch
         import torch.distributed as dist
 
@@ -48,7 +40,6 @@ class MasterAdamW:
             raise ValueError("manual data parallel expects one optimizer param group")
         self.shell = shell
         self.clip = clip
-        self.round_avg = round_avg
         self.params = list(shell.param_groups[0]["params"])
         self.world = (
             dist.get_world_size()
@@ -127,12 +118,9 @@ class MasterAdamW:
         if self.world > 1:
             dist.all_reduce(buf)
             buf.div_(self.world)
-        if self.round_avg:
-            self.low.copy_(buf)
-            buf.copy_(self.low)
-            norm = self._zero1_norm(buf)
-        else:
-            norm = torch.linalg.vector_norm(buf, 2.0)
+        self.low.copy_(buf)
+        buf.copy_(self.low)
+        norm = self._zero1_norm(buf)
         if self.clip is not None:
             buf.mul_((self.clip / (norm + 1e-6)).clamp(max=1.0))
         for group in self.adam.param_groups:
@@ -184,22 +172,16 @@ class MasterAdamW:
 
 
 def install_manual_data_parallel() -> None:
-    """Train on several GPUs without DeepSpeed: plain gradient all-reduce and an fp32-master AdamW.
+    """Train on several GPUs without DeepSpeed: gradient all-reduce and ``MasterAdamW``.
 
-    The action expert has 15.7 M trainable (LoRA) parameters, so ZeRO-1 partitioning saves
-    about 94 MB per GPU, while its engine sits in every backward and step. This keeps
-    Accelerate (data sharding, scheduler, checkpoint files) but in its non-DeepSpeed mode:
-    * ``SimWAMGRPOTrainer.__init__`` refuses multi-GPU without DeepSpeed; it is rebuilt from
-      its source with only that check removed (installation is skipped if the check is not
-      found exactly once);
-    * the model is not wrapped in DDP and Accelerate's autocast is a no-op: the weights are
-      already bf16, as under DeepSpeed;
-    * ``_optimizer_step`` runs ``MasterAdamW`` (registered for checkpointing) and steps the
-      scheduler; gradients are clipped only if ``deepspeed_clip_from_max_grad_norm`` is set,
-      as DeepSpeed does.
-    On by default: with it the grad-enabled forward and backward replay from CUDA graphs
-    (``install_train_graphs``), and a run stays bit-identical to DeepSpeed ZeRO-1.
-    ``manual_dp`` switches it (off: DeepSpeed). Call before the trainer is built.
+    ZeRO-1 saves about 94 MB per GPU on 15.7 M LoRA parameters, while its engine sits in every
+    backward and step. Accelerate stays, in its non-DeepSpeed mode:
+    * ``SimWAMGRPOTrainer.__init__`` is rebuilt from its source without its multi-GPU DeepSpeed
+      check (skipped if the check is not found exactly once);
+    * no DDP wrapping, and Accelerate's autocast is a no-op (the weights are bf16);
+    * ``_optimizer_step`` runs ``MasterAdamW`` and steps the scheduler, clipping only with
+      ``deepspeed_clip_from_max_grad_norm``, as DeepSpeed does.
+    ``manual_dp``. Call before the trainer is built.
     """
     if not options.on("manual_dp"):
         return
@@ -275,10 +257,7 @@ def install_manual_data_parallel() -> None:
             if self.cfg.get("deepspeed_clip_from_max_grad_norm", False)
             else None
         )
-        round_avg = options.text("manual_dp_grad_avg") != "fp32"
-        self._master_adamw = MasterAdamW(
-            self.optimizer.optimizer, clip, round_avg=round_avg
-        )
+        self._master_adamw = MasterAdamW(self.optimizer.optimizer, clip)
         self.accelerator.register_for_checkpointing(self._master_adamw)
 
     resume = T._resume_or_load_checkpoint

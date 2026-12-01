@@ -26,20 +26,13 @@ simwam:
   kv_slot_train: true
   xattn_grouped: nograd     # nograd or off
   pdm_workers: 8            # 0: serial scoring
-  pdm_prefetch: true        # true, rollout or false
+  pdm_prefetch: true
   overlap_reward: true
   fused_lora: true
   manual_dp: true           # false: DeepSpeed ZeRO-1
-  manual_dp_grad_avg: bf16  # fp32 is not bit-identical
   train_graph: true
   train_graph_verify: false
   train_grad_flat: true
-  # bit-identical, off by default
-  kv_slot_shared_nograd: false
-  kv_slot_step_shared: false
-  expand_view: false
-  vis_background: false
-  eval_empty_cache: false
   # faster, not bit-identical
   drop_masks: true
   aiter_attn_bwd: true

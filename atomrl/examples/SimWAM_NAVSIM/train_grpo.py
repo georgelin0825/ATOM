@@ -34,12 +34,9 @@ from examples.SimWAM_NAVSIM.plugin import (
     install_action_velocity_graphs,
     install_aiter_layernorm,
     install_aiter_rmsnorm,
-    install_background_visualize,
     install_batched_logprobs,
     install_cross_attn_kv,
     install_drop_true_masks,
-    install_eval_empty_cache,
-    install_expand_view,
     install_fused_lora_add,
     install_grpo_hook,
     install_lean_lumen_attention,
@@ -63,8 +60,6 @@ install_ref_logprob_cache()
 install_lean_lumen_attention()
 # after the lean attention (its SDPA wrapper must be outermost), before the graphs that capture it
 install_drop_true_masks()
-# around the mask check of expand_condition
-install_expand_view()
 # outside the mask check of the prefill, which must not run under capture
 install_prefill_graph()
 install_action_velocity_graphs()
@@ -76,8 +71,6 @@ install_cross_attn_kv()
 install_aiter_layernorm()
 install_fused_lora_add()
 install_overlap_reward_logprobs()
-install_eval_empty_cache()
-install_background_visualize()
 register_default_resolvers()
 
 

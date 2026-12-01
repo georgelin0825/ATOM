@@ -13,14 +13,6 @@ from examples.SimWAM_NAVSIM import options, plugin
 
 CONFIGS = Path(options.__file__).resolve().parent / "configs"
 BITEXACT = CONFIGS / "optimizations_bitexact.yaml"
-# bit-identical switches that are off by default
-OFF_BY_DEFAULT = (
-    "kv_slot_shared_nograd",
-    "kv_slot_step_shared",
-    "expand_view",
-    "vis_background",
-    "eval_empty_cache",
-)
 # switches whose results differ from the unpatched run
 NOT_BITEXACT = (
     "drop_masks",
@@ -49,8 +41,6 @@ def _resolve(overlay=None, environ=None):
 def test_defaults():
     out = _resolve()
     assert out["lumen"] == ["hf_attn_patch", "aiter_conv", "hf_attn_mask_fallback"]
-    for key in OFF_BY_DEFAULT:
-        assert out["simwam"][key] == "0", key
     for key in NOT_BITEXACT:
         assert out["simwam"][key] == "1", key
     assert out["simwam"]["lora_seed"] == "42"
@@ -71,11 +61,11 @@ def test_bitexact_config_changes_only_the_not_bitexact_switches():
 def test_environment_overrides():
     out = _resolve(
         BITEXACT,
-        {"SIMWAM_GRPO_EXPAND_VIEW": "1", "SIMWAM_GRPO_DROP_MASKS": "On"},
+        {"SIMWAM_GRPO_CUDA_GRAPH": "0", "SIMWAM_GRPO_DROP_MASKS": "On"},
     )
-    assert out["simwam"]["expand_view"] == "1"
+    assert out["simwam"]["cuda_graph"] == "0"
     assert out["simwam"]["drop_masks"] == "on"
-    assert out["source"]["expand_view"] == "env"
+    assert out["source"]["cuda_graph"] == "env"
     assert out["source"]["aiter_rmsnorm"] == "config"
 
 

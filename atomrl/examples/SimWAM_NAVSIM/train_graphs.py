@@ -24,7 +24,6 @@ from examples.SimWAM_NAVSIM.plugin import (
     _OFF,
     _RT,
     _STATS,
-    _TRAIN_PENDING,
     _XKV,
     _copy_changed,
     _kv_shared,
@@ -37,33 +36,17 @@ logger = logging.getLogger(__name__)
 def install_train_graphs() -> None:
     """Replay the policy's grad-enabled ``action_velocity`` forward and backward from CUDA graphs.
 
-    With ``install_batched_logprobs`` each inner epoch makes one grad-enabled ``action_velocity``
-    call followed by one backward. A forward graph and a backward graph are captured per input
-    shape/stride and wrapped in an autograd Function that takes the trainable (LoRA) parameters
-    as explicit inputs, so their gradients leave the backward graph as ordinary outputs and are
-    accumulated, reduced and stepped outside the graph exactly as in eager.
+    One forward and one backward graph per input shape/stride, wrapped in an autograd Function that
+    takes the LoRA parameters as inputs, so their gradients leave the graph as outputs and are
+    reduced and stepped outside it as in eager. Unlike ``make_graphed_callables``, outputs and
+    gradients are cloned out of the pool, the capture-time autograd graph is freed, and warmup
+    never touches ``.grad``. The per-step GEMM views and the lean-attention mask check are handled
+    as in the no-grad graphs; with ``kv_slot_train`` the per-layer ``cat`` writes only the action
+    rows of the shared buffers.
 
-    Unlike ``torch.cuda.make_graphed_callables``:
-    * the parameter gradients and the output are cloned out of the graph's memory pool, so
-      nothing outside the graph holds memory that the next replay overwrites;
-    * the captured output is detached afterwards, which frees the capture-time autograd graph.
-      That graph otherwise keeps the parameters' AccumulateGrad nodes alive with the capture
-      stream recorded on them;
-    * warmup uses ``autograd.grad`` and never touches ``.grad``; each shape gets its own pool.
-
-    The batched call still runs its GEMMs once per step (``_install_chunked_ops``); the per-step
-    views of the caller's chain that the action encoder reads are part of the graph's static
-    inputs, and the lean-attention mask check runs before capture, as in the no_grad graphs.
-
-    Only without DeepSpeed (``install_manual_data_parallel``): with DeepSpeed ZeRO-1 the backward
-    capture segfaults in ``capture_end`` (DeepSpeed 0.19.8, ROCm 7.14), so nothing is installed.
-    Install after ``install_action_velocity_graphs`` (no_grad calls go to that path).
-    ``train_graph`` switches this; ``train_graph_verify`` also runs
-    eager forward and backward before each replay and counts outputs and LoRA gradients that
-    are not bit-identical. With ``kv_slot_train`` the shared video K/V buffers of
-    ``install_batched_logprobs`` are the leading rows of static ``[B, Sv + Sa, D]`` buffers, and inside the
-    captured forward the per-layer concatenation with the action K/V writes only the action rows (same values,
-    no copy of the cache, and attention saves the static buffer instead of a new concatenation per layer).
+    Needs ``install_manual_data_parallel``: under DeepSpeed ZeRO-1 the backward capture segfaults
+    (DeepSpeed 0.19.8, ROCm 7.14). Install after ``install_action_velocity_graphs``.
+    ``train_graph``; ``train_graph_verify`` compares each replay with eager.
     """
     if not options.on("train_graph"):
         return
@@ -145,7 +128,6 @@ def install_train_graphs() -> None:
             g["fwd"].replay()
             ctx.g = g
             ctx.params = inputs[g["n_in"] :]
-            _TRAIN_PENDING["n"] += 1
             return g["out"].clone()
 
         @staticmethod
@@ -163,7 +145,6 @@ def install_train_graphs() -> None:
                     ):
                         p.grad = p.grad.clone()
             g["bwd"].replay()
-            _TRAIN_PENDING["n"] = max(0, _TRAIN_PENDING["n"] - 1)
             if flat is not None:
                 # fresh views, so autograd adopts them as .grad without copying
                 grads = tuple(
@@ -209,7 +190,7 @@ def install_train_graphs() -> None:
         rest = {
             k: v for k, v in cond.items() if k not in _COND and k != "_cuda_graph_tag"
         }
-        # a broadcast input (expand_view) gets dense storage: a static copy with its stride-0 dims would
+        # a broadcast input gets dense storage: a static copy with its stride-0 dims would
         # alias its elements
         inputs = [
             (

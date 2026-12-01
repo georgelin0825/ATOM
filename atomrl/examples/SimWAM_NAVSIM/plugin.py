@@ -4,22 +4,9 @@
 
 """Runtime patches for SimWAM NAVSIM FlowGRPO: Lumen kernels and a faster training loop.
 
-SimWAM is not modified; every change here is applied at run time behind a switch. The
-switches are declared in ``configs/optimizations.yaml`` and read through ``options.py``.
-
-``enable_lumen`` runs after ``configure_grpo`` so the video expert, the LoRA-wrapped action
-expert, the frozen reference expert and the VAE are all in the module tree. Quantization
-stays off. The ``lumen`` section lists the ``LumenConfig`` flags to apply:
-
-* ``hf_attn_patch`` -- ``F.scaled_dot_product_attention`` through Lumen attention. With
-  ``hf_attn_mask_fallback`` a bool keep-mask (True = attend) becomes an additive bias and
-  masked calls that need a gradient stay on torch.
-* ``aiter_conv`` -- ``nn.Conv2d`` and ``nn.Conv3d`` through AITER. ``CausalConv3d.forward``
-  is left in place; only ``_conv_forward`` changes.
-
-Each flag is applied on its own, so one kernel failing to load does not turn the others
-off. The training-loop patches (``install_*``) are listed in README.md; manual data
-parallel and the training CUDA graphs live in ``manual_dp.py`` and ``train_graphs.py``.
+SimWAM is not modified. Every patch has a switch in ``configs/optimizations.yaml``, read
+through ``options.py``; README.md describes each one. Manual data parallel and the training
+CUDA graphs live in ``manual_dp.py`` and ``train_graphs.py``.
 """
 
 from __future__ import annotations
@@ -48,33 +35,6 @@ _PATCHES = ("hf_attn_patch", "aiter_conv")
 # applied by this plugin, not by LumenConfig
 
 
-def _log_coverage(model) -> None:
-    from torch import nn
-
-    n_linear = n_conv2d = n_conv3d = 0
-    for module in model.modules():
-        if isinstance(module, nn.Conv3d):
-            n_conv3d += 1
-        elif isinstance(module, nn.Conv2d):
-            n_conv2d += 1
-        elif isinstance(module, nn.Linear):
-            n_linear += 1
-    parts = []
-    for name in ("video_expert", "action_expert", "ref_action_expert", "vae"):
-        child = getattr(model, name, None)
-        if child is None:
-            continue
-        nparam = sum(p.numel() for p in child.parameters()) / 1e9
-        parts.append(f"{name}={nparam:.2f}B")
-    logger.info(
-        "SimWAM coverage: %s | nn.Linear=%d nn.Conv2d=%d nn.Conv3d=%d",
-        ", ".join(parts) or "unpacked",
-        n_linear,
-        n_conv2d,
-        n_conv3d,
-    )
-
-
 def install_grpo_hook() -> None:
     """Apply Lumen after ``configure_grpo`` without editing SimWAM sources.
 
@@ -98,13 +58,11 @@ def install_grpo_hook() -> None:
 
 
 def install_lora_init_seed() -> None:
-    """Seed every RNG right before ``configure_grpo``, i.e. before LoRA A is initialised.
+    """Seed every RNG (plus rank) right before ``configure_grpo`` draws LoRA A.
 
-    On the NAVSIM path SimWAM seeds only in the trainer, after ``configure_grpo`` has drawn
-    LoRA A with ``kaiming_uniform_``, so two runs of the same config start from different
-    adapters. This calls SimWAM's ``set_global_seed`` (which adds the rank) first; the trainer
-    re-seeds later exactly as before, so rollout noise is unchanged.
-    ``lora_seed`` sets the seed (42, the config's ``seed``); ``off`` disables.
+    On the NAVSIM path SimWAM seeds only in the trainer, after LoRA A is drawn, so two runs of the
+    same config start from different adapters. The trainer re-seeds later as before, so rollout
+    noise is unchanged. ``lora_seed``: the seed, or ``off``.
     """
     value = options.text("lora_seed")
     if value in _OFF:
@@ -129,11 +87,8 @@ def install_lora_init_seed() -> None:
 def install_ref_logprob_cache() -> None:
     """Score each rollout with the frozen reference expert once, not once per inner epoch.
 
-    ``_policy_loss`` runs ``action_chain_logprobs(..., use_ref=True)`` under ``no_grad`` in
-    every inner epoch, on the same rollout (``cond_bg``, chain, timesteps, deltas, stoch_idx)
-    and with the frozen ``ref_action_expert``, so all epochs get the same result. The first
-    result is kept on the rollout dict and returned to the later epochs.
-    ``ref_cache`` switches it.
+    Every inner epoch calls ``action_chain_logprobs(..., use_ref=True)`` on the same rollout with
+    the frozen expert; the first result is kept on the rollout dict. ``ref_cache``.
     """
     if not options.on("ref_cache"):
         return
@@ -173,20 +128,14 @@ _LEAN_ATTN = {"on": False, "flag": None}
 
 
 def install_lean_lumen_attention() -> None:
-    """Make ``hf_attn_patch``'s masked no-grad attention capturable, and launch it once per call.
+    """One capturable Triton launch for ``hf_attn_patch``'s masked no-grad attention.
 
-    ``hf_attn_patch`` sends masked no-grad calls to Lumen's Triton ``attn_fwd``, whose
-    dispatcher copies unit scales from the host; under CUDA graph capture that copy raises and
-    ``hf_attn_patch`` silently falls back to torch SDPA, so a captured graph would record a
-    different kernel. This calls the same Triton forward with resident scales instead.
-    Inside ``action_velocity`` the masks (the action rows of the MoT mask and the context mask)
-    are all True, so ``hf_attn_patch``'s bias is all zeros. The same zero bias is kept resident
-    and broadcast over the batch with stride 0, so one launch serves all samples instead of one
-    launch per sample, and the bias is not rebuilt per call. Whether the masks are all True is
-    checked once per condition, outside capture; other calls go to ``hf_attn_patch`` and are
-    never captured.
-    Needs ``hf_attn_patch``. ``lean_attn`` switches it; ``lean_attn_verify`` also runs
-    ``hf_attn_patch`` on every uncaptured call and counts outputs that are not bit-identical.
+    ``hf_attn_patch`` copies unit scales from the host, which raises under CUDA graph capture and
+    silently falls back to torch SDPA. Inside ``action_velocity`` the masks are all True (checked
+    once per condition, outside capture), so its bias is all zeros: a resident zero bias broadcast
+    over the batch (stride 0) and resident scales give one launch for all samples. Other calls go
+    to ``hf_attn_patch`` and are never captured. ``lean_attn``; ``lean_attn_verify`` compares
+    every uncaptured call with ``hf_attn_patch``.
     """
     if not options.on("lean_attn"):
         return
@@ -364,19 +313,12 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 def install_drop_true_masks() -> None:
     """Call SDPA without the attention masks when they are all True.
 
-    In this example every mask the action expert and the video prefill pass to SDPA is all True:
-    the GRPO condition is a single frame (so ``first_frame_causal`` masks nothing), the action rows
-    of the MoT mask see every video and action token, and the NAVSIM dataset sets the text mask to
-    ones (``context_mask = torch.ones_like(...)`` after zeroing the padding). A bool mask still
-    sends SDPA to the masked kernels (``hf_attn_patch``'s Lumen Triton for no-grad calls, aotriton
-    with a bias for grad-enabled ones); without it torch takes its flash path for both, so
-    rollout and training run the same attention forward. The masks are checked once per
-    condition (``build_action_condition`` / ``expand_condition``, outside any CUDA graph) and per
-    video prefill; a condition with a False entry keeps the masked path. Not bit-identical to
-    the masked kernels. ``drop_masks`` switches it.
-    With ``aiter_attn_bwd`` the grad-enabled calls keep torch's flash forward (the rollout's kernel)
-    and run their backward with aiter's flash-attention backward (``aiter_attn_bwd_deterministic``
-    selects its deterministic mode).
+    Here every mask of the action expert and the video prefill is all True (one-frame condition,
+    NAVSIM text mask set to ones). Without a bool mask torch takes its flash path for rollout and
+    training alike. Checked once per condition and per prefill, outside any CUDA graph; a False
+    entry keeps the masked path. Not bit-identical. ``drop_masks``; with ``aiter_attn_bwd`` the
+    grad-enabled calls keep torch's flash forward and run aiter's flash-attention backward
+    (``aiter_attn_bwd_deterministic``).
     """
     if not options.on("drop_masks"):
         return
@@ -551,74 +493,15 @@ def install_drop_true_masks() -> None:
     MoT.prefill_video_cache = prefill_video_cache
 
 
-def install_expand_view() -> None:
-    """Repeat a one-sample condition's video K/V over the group as a broadcast view instead of a copy.
-
-    ``expand_condition`` repeats every layer's cached video K/V ``group_size`` times along the batch
-    (``repeat_interleave``): 60 copies of ``[G, 252, 3072]`` per rollout, about 0.7 GB written and held while the
-    condition lives. With one sample per condition (the batch per rank here) the same values are an ``expand``
-    view of the ``[1, 252, 3072]`` cache. Every reader copies or concatenates them (the CUDA graphs' static
-    buffers, the shared repeated buffers, the attention's ``cat`` with the action K/V), so their outputs are the
-    same bit for bit; an in-place write into the view would raise instead of changing other rows. The context and
-    its mask are still repeated as before (the context enters GEMMs, whose kernel may depend on the strides).
-    ``expand_view`` switches it.
-    """
-    if not _switch("expand_view"):
-        return
-    from simwam.models.wan22.simwam_grpo import ActionGRPOMixin
-
-    if getattr(ActionGRPOMixin.expand_condition, "_view", False):
-        return
-    original = ActionGRPOMixin.expand_condition
-    stats = {"views": 0, "copies": 0}
-
-    def expand_condition(self, cond, group_size, *args, **kwargs):
-        g = int(group_size)
-        kv = cond.get("video_kv_cache") or []
-        if (
-            g <= 1
-            or not kv
-            or any(
-                t.shape[0] != 1 or t.requires_grad
-                for layer in kv
-                for t in (layer["k"], layer["v"])
-            )
-        ):
-            stats["copies"] += 1
-            return original(self, cond, group_size, *args, **kwargs)
-        out = original(
-            self, {**cond, "video_kv_cache": []}, group_size, *args, **kwargs
-        )
-        out["video_kv_cache"] = [
-            {
-                "k": layer["k"].expand(g, *layer["k"].shape[1:]),
-                "v": layer["v"].expand(g, *layer["v"].shape[1:]),
-            }
-            for layer in kv
-        ]
-        stats["views"] += 1
-        return out
-
-    expand_condition._view = True
-    ActionGRPOMixin.expand_condition = expand_condition
-    _STATS["expand_view"] = stats
-    logger.info("one-sample conditions repeat their video K/V as broadcast views")
-
-
 def install_action_velocity_graphs() -> None:
-    """Replay ``action_velocity`` from CUDA graphs when no gradient is needed.
+    """Replay no-grad ``action_velocity`` from CUDA graphs.
 
-    The action expert runs on 8 action tokens per sample, so its forward is a few
-    thousand small kernels and is bound by launch overhead. Rollout denoising, the
-    rollout's old log-probs and the reference log-probs all call ``action_velocity``
-    under ``no_grad`` with fixed shapes. One graph is captured per (expert, shapes);
-    a call copies its inputs into the graph's static tensors and replays. The KV cache
-    of a condition is copied once per condition, not once per call. Inside the graphs the per-layer
-    ``cat`` of the cached video K/V and the action K/V writes only the action rows behind the video rows
-    of a static buffer (bit-identical; ``kv_slot`` off captures the plain ``cat``; the deterministic
-    eval always does).
-    ``cuda_graph`` switches this; ``cuda_graph_verify`` also runs eager on every call and counts
-    outputs that are not bit-identical.
+    The action expert runs on 8 tokens per sample and is launch-bound. Rollout denoising and the
+    old and reference log-probs call it under ``no_grad`` with fixed shapes: one graph per (expert,
+    shapes), inputs copied into static tensors, a condition's KV cache once per condition. With
+    ``kv_slot`` the per-layer ``cat`` of video and action K/V writes only the action rows of a
+    static buffer (bit-identical; the eval keeps the plain ``cat``). ``cuda_graph``;
+    ``cuda_graph_verify`` compares every replay with eager.
     """
     if not options.on("cuda_graph"):
         return
@@ -630,14 +513,6 @@ def install_action_velocity_graphs() -> None:
     eager = ActionGRPOMixin.action_velocity
     verify = options.on("cuda_graph_verify")
     kv_slot = _switch("kv_slot")
-    # kv_slot_shared_nograd: the batched no-grad calls (the rollout's log-probs) also write only the action rows,
-    # into the static buffers the shared video K/V are the leading rows of (kv_slot_train); while a training
-    # forward awaits its backward they use graphs captured without it
-    kv_slot_shared = _switch("kv_slot_shared_nograd")
-    # kv_slot_step_shared: the per-step calls (rollout denoising) read the video K/V in place from the leading
-    # rows of the condition's shared buffers, filled when the condition is first used, instead of copying them
-    # into the graph's own slot buffers on every new condition
-    kv_step_shared = _switch("kv_slot_step_shared")
     graphs = {}
     stats = {
         "replay": 0,
@@ -646,12 +521,9 @@ def install_action_velocity_graphs() -> None:
         "loads": 0,
         "kv_slots": 0,
         "kv_slot_cats": 0,
-        "kv_slot_shared_cats": 0,
-        "step_shared": 0,
     }
     serial = [0]
     in_eval = [False]
-    shared_slot = [False]
     slots = {}
     xshared = {}
     torch_cat = torch.cat
@@ -663,18 +535,8 @@ def install_action_velocity_graphs() -> None:
         if out is None and dim == 1 and len(tensors) == 2:
             a, b = tensors
             hit = slots.get(a.data_ptr())
-            shared = False
-            if hit is None and shared_slot[0]:
-                hit = _KV_TRAIN_SLOTS.get(a.data_ptr())
-                shared = hit is not None
-                if shared and a.stride() != hit[0].stride():
-                    hit = None
             if hit is not None:
                 full, sv = hit
-                if shared and 0 < a.shape[0] < full.shape[0]:
-                    # the leading rows of a shared buffer (kv_slot_step_shared): contiguous, the same
-                    # layout as a per-step graph's own slot buffer
-                    full = full[: a.shape[0]]
                 if (
                     a.dtype == b.dtype == full.dtype
                     and tuple(a.shape) == (full.shape[0], sv, *full.shape[2:])
@@ -682,7 +544,7 @@ def install_action_velocity_graphs() -> None:
                     == (full.shape[0], full.shape[1] - sv, *full.shape[2:])
                 ):
                     full[:, sv:].copy_(b)
-                    stats["kv_slot_shared_cats" if shared else "kv_slot_cats"] += 1
+                    stats["kv_slot_cats"] += 1
                     return full
         return (
             torch_cat(tensors, dim) if out is None else torch_cat(tensors, dim, out=out)
@@ -731,7 +593,6 @@ def install_action_velocity_graphs() -> None:
         tensors,
         xkv=None,
         slot=False,
-        slot_shared=False,
     ):
         # ActionDiT keeps its RoPE table as a plain CPU attribute and copies it to the
         # device on every forward; a pageable host copy cannot be captured.
@@ -750,9 +611,8 @@ def install_action_velocity_graphs() -> None:
         if slot:
             slot_tensors(cond, tensors, s_tensors)
         s_cond = static_cond(cond, s_tensors)
-        if slot or slot_shared:
+        if slot:
             torch.cat = slot_cat
-            shared_slot[0] = slot_shared
         if xkv is not None:
             # the graph reads the per-layer context K/V from the shared buffers, refilled outside it
             expert = self.ref_action_expert if use_ref else self.action_expert
@@ -772,7 +632,6 @@ def install_action_velocity_graphs() -> None:
                 out = eager(self, s_lat, s_t, s_cond, use_ref=use_ref)
         finally:
             torch.cat = torch_cat
-            shared_slot[0] = False
             slots.clear()
             _XKV["pre"] = {}
         return {
@@ -803,32 +662,6 @@ def install_action_velocity_graphs() -> None:
             else None
         )
         slot = kv_slot and not in_eval[0]
-        slot_shared = (
-            kv_slot_shared
-            and slot
-            and _XKV["reps"] > 1
-            and bool(_KV_TRAIN_SLOTS)
-            and _TRAIN_PENDING["n"] == 0
-        )
-        step_shared = False
-        w = int(getattr(self, "grpo_num_sde_steps", 0) or 0)
-        if (
-            kv_step_shared
-            and slot
-            and _XKV["reps"] <= 1
-            and _SHARED_KV["repeat"] is not None
-            and w > 1
-            and not getattr(self, "grpo_merge_sde_window", False)
-            and _RT.get("kv_slot_train")
-            and _TRAIN_PENDING["n"] == 0
-        ):
-            shared_tensors = _step_shared_tensors(
-                cond, tensors, lambda: _SHARED_KV["repeat"](cond, w)
-            )
-            if shared_tensors is not None:
-                tensors, step_shared = shared_tensors, True
-                slot_shared = True
-                stats["step_shared"] += 1
         key = (
             bool(use_ref),
             tuple(latents_action.shape),
@@ -840,8 +673,6 @@ def install_action_velocity_graphs() -> None:
             xkv is not None,
             _XKV["reps"],
             slot,
-            slot_shared,
-            step_shared,
         )
         g = graphs.get(key)
         if g is None and lean is False:
@@ -859,7 +690,6 @@ def install_action_velocity_graphs() -> None:
                     tensors,
                     xkv,
                     slot,
-                    slot_shared,
                 )
             except Exception as exc:  # noqa: BLE001 - any capture failure keeps eager
                 logger.warning(
@@ -926,97 +756,12 @@ def install_action_velocity_graphs() -> None:
     logger.info("action_velocity replays CUDA graphs under no_grad (verify=%s)", verify)
 
 
-def install_background_visualize() -> None:
-    """Rank 0 renders the periodic rollout figures in a background thread.
-
-    ``_maybe_visualize`` loads the scenes and draws the figures on rank 0 only (about 0.65 s every
-    ``vis.every`` steps on NAVSIM), and the other ranks wait for it at the next rollout's reward gather. The
-    rollout's tensors the figures need are copied to the host first and the step number is frozen, so the
-    figures are the same; the thread draws while training goes on. A rollout without the precomputed
-    reference trajectory (which needs the model) is drawn in place as before; a new figure waits for the
-    previous one. ``vis_background`` switches it.
-    """
-    if not _switch("vis_background"):
-        return
-    import atexit
-    import threading
-
-    import torch
-    from simwam.trainer_grpo import SimWAMGRPOTrainer
-
-    if getattr(SimWAMGRPOTrainer._maybe_visualize, "_background", False):
-        return
-    original = SimWAMGRPOTrainer._maybe_visualize
-    render = SimWAMGRPOTrainer._visualize_rollout
-    state = {"thread": None}
-
-    class _AtStep:
-        # the trainer as of the visualised step: global_step is frozen, everything else is the trainer's
-        def __init__(self, trainer, step):
-            self.__dict__.update(_trainer=trainer, global_step=step)
-
-        def __getattr__(self, name):
-            return getattr(self._trainer, name)
-
-    def draw(view, rollout):
-        try:
-            render(view, None, rollout)
-        # as in _maybe_visualize: figures never stop training
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "GRPO rollout visualization failed at step %d: %s",
-                view.global_step,
-                exc,
-            )
-
-    def host(t):
-        return t.detach().to("cpu", copy=True) if torch.is_tensor(t) else t
-
-    def maybe_visualize(self, model, rollout):
-        if not self.vis_enabled or not self.accelerator.is_main_process:
-            return
-        if self.vis_every <= 0 or self.global_step % self.vis_every != 0:
-            return
-        if rollout.get("il_abs") is None:
-            return original(self, model, rollout)
-        if state["thread"] is not None:
-            state["thread"].join()
-        snapshot = {
-            "cond_b": {"action_horizon": int(rollout["cond_b"]["action_horizon"])},
-            "tokens": list(rollout["tokens"]),
-            "abs_group": host(rollout["abs_group"]),
-            "il_abs": host(rollout["il_abs"]),
-            "rewards": host(rollout["rewards"]),
-        }
-        thread = threading.Thread(
-            target=draw,
-            args=(_AtStep(self, int(self.global_step)), snapshot),
-            name="grpo-visualize",
-            daemon=True,
-        )
-        state["thread"] = thread
-        thread.start()
-
-    def finish():
-        if state["thread"] is not None:
-            state["thread"].join(timeout=120)
-
-    atexit.register(finish)
-    maybe_visualize._background = True
-    SimWAMGRPOTrainer._maybe_visualize = maybe_visualize
-    logger.info("rank 0 draws the rollout figures in a background thread")
-
-
 def install_prefill_graph() -> None:
     """Replay the video prefill of ``build_action_condition`` from a CUDA graph.
 
-    The video expert is frozen and its prefill runs once per rollout condition with fixed
-    shapes (one frame, the same context length): about 30 layers of eager ops whose launch cost
-    the GPU does not hide, so the host spends far longer on it than the GPU does. One graph is
-    captured per input signature (shapes, strides, dtypes, and whether the masks are all True);
-    a call copies its inputs into the graph's static tensors, replays, and returns a copy of the
-    per-layer K/V. Grad-enabled calls, inputs not all on the GPU and failed captures run eagerly.
-    ``prefill_graph`` switches it.
+    The frozen video expert's prefill runs once per condition with fixed shapes and is
+    launch-bound. One graph per input signature (shapes, strides, dtypes, whether the masks are
+    all True); grad-enabled calls, non-GPU inputs and failed captures run eagerly. ``prefill_graph``.
     """
     if not _switch("prefill_graph"):
         return
@@ -1125,32 +870,6 @@ def install_prefill_graph() -> None:
     logger.info("the video prefill replays a CUDA graph")
 
 
-def install_eval_empty_cache() -> None:
-    """Return the allocator's cached blocks to the device after each deterministic eval.
-
-    The eval runs its own shapes on top of the training's resident memory and is the peak; its cached
-    blocks would otherwise stay reserved for the rest of the run. ``eval_empty_cache`` switches it.
-    """
-    if not _switch("eval_empty_cache"):
-        return
-    import torch
-    from simwam.trainer_grpo import SimWAMGRPOTrainer
-
-    if getattr(SimWAMGRPOTrainer._eval_deterministic, "_empty_cache", False):
-        return
-    original = SimWAMGRPOTrainer._eval_deterministic
-
-    def eval_deterministic(self):
-        try:
-            return original(self)
-        finally:
-            torch.cuda.empty_cache()
-
-    eval_deterministic._empty_cache = True
-    SimWAMGRPOTrainer._eval_deterministic = eval_deterministic
-    logger.info("the allocator cache is emptied after each deterministic eval")
-
-
 _CHUNK = {"sizes": None, "views": None}
 # data pointers of the repeated-condition buffers that shared_kv shares between the batched
 # log-prob calls; the CUDA graphs use them as their static inputs instead of keeping copies
@@ -1158,41 +877,6 @@ _KV_SHARE = {"ptrs": set()}
 # shared video K/V buffer address -> (static [B, Sv + Sa, D] buffer it is the leading rows of, Sv); filled by
 # install_batched_logprobs with kv_slot_train, read by the training graphs' capture
 _KV_TRAIN_SLOTS = {}
-# training-graph forwards whose backward has not run yet: their action rows in _KV_TRAIN_SLOTS are still needed,
-# so a no-grad call meanwhile must not write there (kv_slot_shared_nograd)
-_TRAIN_PENDING = {"n": 0}
-# install_batched_logprobs' shared_repeat(cond, w): the condition repeated w times in the shared buffers (filled
-# when another condition held them), for the per-step graphs with kv_slot_step_shared
-_SHARED_KV = {"repeat": None}
-
-
-def _step_shared_tensors(cond, tensors, get_rep):
-    """kv_slot_step_shared: ``tensors`` (the video K/V of every layer, then the other condition
-    tensors) with the video K/V replaced by the leading rows of the condition's shared buffers, which are the
-    leading rows of the static slot buffers of KV_SLOT_TRAIN; None when they cannot be used (one-sample
-    conditions, buffers without slots, other shapes). ``get_rep()`` returns the repeated condition.
-    """
-    n = 2 * len(cond["video_kv_cache"])
-    rows = int(tensors[0].shape[0]) if n else 0
-    if rows < 2:
-        return None
-    rep = get_rep()
-    kv = [t for layer in rep["video_kv_cache"] for t in (layer["k"], layer["v"])]
-    if len(kv) != n:
-        return None
-    out = []
-    for t, s in zip(tensors[:n], kv):
-        if not (
-            _kv_shared(s)
-            and s.data_ptr() in _KV_TRAIN_SLOTS
-            and s.dtype == t.dtype
-            and s.dim() == t.dim()
-            and s.shape[0] > rows
-            and s.shape[1:] == t.shape[1:]
-        ):
-            return None
-        out.append(s[:rows])
-    return out + list(tensors[n:])
 
 
 # train_grad_flat: the manual-DP optimizer's flat bf16 gradient buffer and id(param) -> (offset,
@@ -1228,15 +912,10 @@ _XKV = {"reps": 0, "pre": {}}
 def install_cross_attn_kv() -> None:
     """Compute the cross-attention K/V of the text context once instead of per step.
 
-    The action expert's cross-attention projects the same context (``text_embedding`` of the condition's
-    text) in every layer, every denoising step and every stacked step of a batched log-prob call. In a
-    batched call the context is ``W`` copies of the condition's, so K/V are computed on the first copy and
-    repeated (gradients sum over the copies); the rollout's no-grad log-probs and the training forward
-    take this same path, so they still match bit for bit. Rollout denoising reads per-layer K/V computed
-    once per condition (see ``install_action_velocity_graphs``); the deterministic eval, whose condition is
-    ``group_size`` times larger, computes them inside its graphs instead of keeping buffers that size.
-    Results are no longer bit-identical to the unpatched model: the projections run on fewer rows.
-    ``xattn_kv`` switches it.
+    Rollout denoising reads per-layer K/V computed once per condition (in buffers the CUDA graphs
+    read; the eval, whose condition is ``group_size`` times larger, computes them inside its
+    graphs). A batched call's context is ``W`` copies, so K/V come from the first copy. Not
+    bit-identical (projections on fewer rows). ``xattn_kv``.
     """
     if not _switch("xattn_kv"):
         return
@@ -1247,11 +926,9 @@ def install_cross_attn_kv() -> None:
         return
     original = wvd.CrossAttention.forward
     stats = {"pre": 0, "dedup": 0, "full": 0, "grouped": 0}
-    # xattn_grouped: a batched call attends each of the W step groups to the one copy of the context
-    # K/V instead of repeating K/V W times (no concatenation, W times less K/V read); each query row sees the
-    # same keys and values as before, so the output is the same bit for bit. Only in the no-grad calls (the
-    # rollout's log-probs): grad-enabled ones would run W attention backwards and their summed gradients cost
-    # about as much as the forward saves.
+    # xattn_grouped: a batched no-grad call attends each of the W step groups to the one copy of the context
+    # K/V instead of W repeats (same keys and values per query row, so bit-identical). Not for grad-enabled
+    # calls: W attention backwards cost about what the forward saves.
     _switch("xattn_grouped")
 
     def forward(self, x, ctx, ctx_mask=None):
@@ -1384,13 +1061,11 @@ def _chunk_active(x) -> bool:
 def _install_chunked_ops() -> None:
     """Run the GEMMs of a batched call once per original step.
 
-    While ``_CHUNK["sizes"]`` holds the per-step batch sizes, every ``nn.Linear``, LoRA matmul and
-    Lumen bf16 GEMM whose input has that total batch runs once per step on its slice and the
-    outputs are concatenated. The GEMMs then have the shapes and strides of the unbatched path,
-    so they pick the same kernels, and autograd accumulates each LoRA weight gradient from the
-    same per-step GEMMs in the same order. ``_CHUNK["views"]`` maps ``id(weight)`` to per-step
-    inputs that replace the slices: the action encoder is fed ``chain[:, k]``, a non-contiguous
-    view, which ``F.linear`` computes as a matmul plus a separate bias add.
+    While ``_CHUNK["sizes"]`` is set, every ``nn.Linear`` and LoRA matmul whose input has that total
+    batch runs per step and concatenates, so the GEMMs keep the unbatched shapes and kernels and
+    each LoRA weight gradient accumulates in the same order. ``_CHUNK["views"]`` maps
+    ``id(weight)`` to per-step inputs that replace the slices (the action encoder reads the
+    non-contiguous ``chain[:, k]``).
     """
     import torch
     from simwam.models.wan22.lora import LoRALinear
@@ -1434,22 +1109,12 @@ def _install_chunked_ops() -> None:
 def install_batched_logprobs() -> None:
     """Score all stochastic steps of a chain with one grad-enabled ``action_velocity`` call.
 
-    ``action_chain_logprobs`` calls the action expert once per stochastic step (3 by default),
-    each on the same ``B*G`` samples. With gradients on, the steps are stacked along the batch
-    and the expert runs once on ``W*B*G`` samples, so the element-wise kernels of its forward
-    and backward launch once instead of ``W`` times. The GEMMs still run once per step (see
-    ``_install_chunked_ops``), which keeps the result bit-identical to the unbatched path: a
-    single GEMM over ``W*B*G`` rows picks other kernels, and its LoRA weight gradient would be
-    one reduction instead of ``W`` GEMMs summed in bf16. The per-step SDE mean, std, clamping and
-    reduction are unchanged. No-grad calls (old and reference log-probs) keep the original path,
-    which the CUDA graphs already make cheap. Only the rigorous-SDE, unmerged path is batched.
-    ``batched_logp`` switches this.
-    Not bit-identical: ``batched_gemm`` runs each GEMM once over all steps (no per-step split);
-    ``batched_logp_nograd`` batches the no-grad calls (the rollout's old and reference log-probs) the same
-    way, so they take the training path and the rollout's log-probs match the first inner update's. Turn
-    both off for the per-step path.
-    ``shared_kv`` keeps the condition repeated ``W`` times (video K/V, context) in one set of buffers per
-    shape instead of one copy per condition plus one per CUDA graph that reads it.
+    The steps are stacked along the batch, so the element-wise kernels launch once instead of
+    ``W`` times. GEMMs still run per step (``_install_chunked_ops``), which keeps it bit-identical.
+    Only the rigorous-SDE, unmerged path is batched. ``batched_logp``. Not bit-identical:
+    ``batched_gemm`` (one GEMM over all steps) and ``batched_logp_nograd`` (the rollout's no-grad
+    log-probs take the same path). ``shared_kv`` keeps the repeated condition in one set of
+    buffers per shape that the CUDA graphs read in place.
     """
     if not options.on("batched_logp"):
         return
@@ -1541,9 +1206,6 @@ def install_batched_logprobs() -> None:
             rep["context"], rep["context_mask"] = bufs[2 * n], bufs[2 * n + 1]
             cond[key] = rep
         return rep
-
-    if share:
-        _SHARED_KV["repeat"] = shared_repeat
 
     def repeat_cond(cond, w):
         if share:
@@ -1769,15 +1431,38 @@ def _pdm_worker_score(task):
     )
 
 
-def install_parallel_pdm_reward() -> None:
-    """Score the trajectories of one ``score_batch`` call in a process pool.
+def _pdm_rewards(reward, tokens, results, device):
+    """Rewards, failure counters and sub-metric rows of the workers' ``results``, as ``score_batch`` sets them."""
+    import torch
+    from simwam.datasets.navsim.pdm_reward import _SUBMETRIC_COLUMNS
 
-    ``NavSimPDMReward.score_batch`` runs the closed-loop PDM simulation for each of the
-    ``B*G`` trajectories one after another on the trainer's CPU thread. The scores are
-    independent and deterministic, so they are computed by a persistent pool of spawned
-    workers, each holding its own reward object built with the same arguments, and are
-    reassembled in order together with the failure counters and per-sample sub-metrics.
-    ``pdm_workers`` sets the pool size (``0`` turns this off).
+    reward.last_num_total = len(tokens)
+    reward.last_num_missing = 0
+    reward.last_num_failed = 0
+    reward._true_pdms, reward._submetric_rows = [], []
+    nan_row = {name: float("nan") for name in _SUBMETRIC_COLUMNS}
+    rewards = []
+    for token, res in zip(tokens, results):
+        if res[0] == "ok":
+            reward._true_pdms.append(res[2])
+            reward._submetric_rows.append(res[3])
+            rewards.append(res[1])
+            continue
+        if res[0] == "missing":
+            reward.last_num_missing += 1
+        else:
+            reward.last_num_failed += 1
+            logger.warning("PDM scoring failed for token %s: %s", token, res[1])
+        rewards.append(reward.failure_reward)
+        reward._submetric_rows.append(dict(nan_row))
+    return torch.tensor(rewards, device=device, dtype=torch.float32)
+
+
+def install_parallel_pdm_reward() -> None:
+    """Score the trajectories of one ``score_batch`` call in a pool of spawned workers.
+
+    Each worker holds a reward object built with the same arguments; scores, failure counters and
+    sub-metrics are reassembled in order. ``pdm_workers`` (``0``: serial).
     """
     workers = int(options.text("pdm_workers") or 0)
     if workers <= 0:
@@ -1785,7 +1470,7 @@ def install_parallel_pdm_reward() -> None:
 
     import numpy as np
     import torch
-    from simwam.datasets.navsim.pdm_reward import _SUBMETRIC_COLUMNS, NavSimPDMReward
+    from simwam.datasets.navsim.pdm_reward import NavSimPDMReward
 
     if getattr(NavSimPDMReward.score_batch, "_parallel", False):
         return
@@ -1821,26 +1506,7 @@ def install_parallel_pdm_reward() -> None:
         results = pool.map(
             _pdm_worker_score, [(t, poses_np[i]) for i, t in enumerate(tokens)]
         )
-        self.last_num_total = len(tokens)
-        self.last_num_missing = 0
-        self.last_num_failed = 0
-        self._true_pdms, self._submetric_rows = [], []
-        nan_row = {name: float("nan") for name in _SUBMETRIC_COLUMNS}
-        rewards = []
-        for token, res in zip(tokens, results):
-            if res[0] == "ok":
-                self._true_pdms.append(res[2])
-                self._submetric_rows.append(res[3])
-                rewards.append(res[1])
-                continue
-            if res[0] == "missing":
-                self.last_num_missing += 1
-            else:
-                self.last_num_failed += 1
-                logger.warning("PDM scoring failed for token %s: %s", token, res[1])
-            rewards.append(self.failure_reward)
-            self._submetric_rows.append(dict(nan_row))
-        return torch.tensor(rewards, device=device, dtype=torch.float32)
+        return _pdm_rewards(self, tokens, results, device)
 
     __init__._parallel = True
     score_batch._parallel = True
@@ -1851,14 +1517,10 @@ def install_parallel_pdm_reward() -> None:
 
 
 def install_aiter_rmsnorm() -> None:
-    """SimWAM ``RMSNorm`` on AITER's CK ``rms_norm``: one fused launch instead of the eager chain.
+    """SimWAM ``RMSNorm`` on AITER's CK ``rms_norm`` (bf16, width 3072).
 
-    The kernel normalises and multiplies by the weight in one pass, without the bf16 rounding
-    eager applies before the weight multiply, so it is not bit-identical. It has no backward:
-    grad-enabled calls go through an autograd Function whose backward computes the input
-    gradient from the RMSNorm formula in fp32 (the norm weights are frozen here; a weight
-    gradient is computed too if one is needed). Only bf16 with the widths checked below.
-    ``aiter_rmsnorm`` switches it.
+    Not bit-identical (no bf16 rounding before the weight multiply). The kernel has no backward:
+    grad-enabled calls compute the gradient from the RMSNorm formula in fp32. ``aiter_rmsnorm``.
     """
     if not options.on("aiter_rmsnorm"):
         return
@@ -1918,13 +1580,10 @@ def install_aiter_rmsnorm() -> None:
 
 
 def install_fused_lora_add() -> None:
-    """``LoRALinear.forward`` adds the scaled adapter output with one ``torch.add(alpha=)``.
+    """``LoRALinear`` adds the scaled adapter output with one ``torch.add(alpha=)``.
 
-    SimWAM computes ``out + self.scaling * lora`` as a multiply and an add. With the
-    default ``alpha / r = 2.0`` the scale is a power of two, so ``torch.add(out, lora,
-    alpha=scaling)`` rounds the same way. Inside a batched log-prob call the LoRA matmuls
-    still run once per original step (as in ``install_batched_logprobs``), so the weight
-    gradients come from the same per-step GEMMs. ``fused_lora`` switches it.
+    With ``alpha / r = 2.0`` the scale is a power of two, so it rounds like SimWAM's multiply and
+    add. Inside a batched call the LoRA matmuls still run per step. ``fused_lora``.
     """
     if not _switch("fused_lora"):
         return
@@ -1954,13 +1613,10 @@ def install_fused_lora_add() -> None:
 
 
 def install_aiter_layernorm() -> None:
-    """``nn.LayerNorm`` with affine weights on aiter's Triton ``layer_norm`` (forward and backward).
+    """Affine ``nn.LayerNorm`` (bf16, GPU) on aiter's Triton ``layer_norm``, forward and backward.
 
-    In the DiT blocks this is the cross-attention input norm (``norm3``; the other two norms have no weights and
-    are fused with the modulation by ``install_fused_ln_modulate``). Rollout and training both take aiter's
-    kernel, so they still agree with each other; it is not bit-identical to torch's LayerNorm. Calls that are
-    not bf16 on the GPU with weight and bias over the last dimension keep torch's. ``aiter_layernorm``
-    switches it.
+    In the DiT blocks this is the cross-attention input norm. Not bit-identical to torch.
+    ``aiter_layernorm``.
     """
     if not _switch("aiter_layernorm"):
         return
@@ -2004,22 +1660,18 @@ def install_aiter_layernorm() -> None:
 def install_overlap_reward_logprobs() -> None:
     """Score PDM rewards in the worker pool while the rollout's log-probs run on the GPU.
 
-    ``_rollout`` scores the trajectories and only then computes the old log-probs, which do
-    not depend on the rewards. With the pool from ``install_parallel_pdm_reward`` the
-    rewards are submitted asynchronously right after sampling; the old log-probs and the
-    reference log-probs of the first inner epoch (stored where ``install_ref_logprob_cache``
-    looks) are computed while the workers simulate, and the rewards are collected before the
-    advantages. Everything else follows ``SimWAMGRPOTrainer._rollout``.
-    Needs both of those patches; ``overlap_reward`` switches it. With ``pdm_prefetch`` the next batch's metric
-    caches are loaded into the workers while the current batch trains; ``rollout`` loads the batch's own when its
-    rollout starts and ``0`` turns prefetching off.
+    The rewards are submitted right after sampling; the old log-probs and the first epoch's
+    reference log-probs (where ``install_ref_logprob_cache`` looks) run while the workers
+    simulate. Otherwise follows ``SimWAMGRPOTrainer._rollout``. Needs
+    ``install_parallel_pdm_reward``. ``overlap_reward``; with ``pdm_prefetch`` the next batch's
+    metric caches are loaded into the workers while the current batch trains.
     """
     if not options.on("overlap_reward"):
         return
     import time
 
     import torch
-    from simwam.datasets.navsim.pdm_reward import _SUBMETRIC_COLUMNS, NavSimPDMReward
+    from simwam.datasets.navsim.pdm_reward import NavSimPDMReward
     from simwam.trainer_grpo import SimWAMGRPOTrainer
 
     if getattr(SimWAMGRPOTrainer._rollout, "_overlap", False):
@@ -2031,38 +1683,11 @@ def install_overlap_reward_logprobs() -> None:
         return
     rollout_orig = SimWAMGRPOTrainer._rollout
     workers = int(options.text("pdm_workers") or 8)
-    prefetch = options.text("pdm_prefetch")
-    _switch("pdm_prefetch")
-    if prefetch == "rollout":
-        # the current batch's metric caches are loaded into the workers when the rollout starts, queued ahead of the
-        # scoring that needs them. Every worker loads every token of the batch, and the VAE, condition and denoising
-        # (~140 ms on MI350X) are not enough to hide that: in a 4-card run the scoring then waited ~250 ms more per
-        # rollout than with "1"
-        _PDM_PREFETCH["on"] = True
-        next_orig = SimWAMGRPOTrainer._next_batch
-
-        def _next_batch(self):
-            batch = next_orig(self)
-            reward = self.action_reward
-            if hasattr(reward, "_pool_init_args"):
-                pool = _pdm_pool(reward, workers)
-                _PDM_PREFETCH["warm"] = [
-                    pool.map_async(
-                        _pdm_worker_warm, [token] * reward._pool_workers, chunksize=1
-                    )
-                    for token in dict.fromkeys(batch["token"])
-                ]
-                _PDM_PREFETCH["warm_t"] = time.time()
-                pdm = _STATS.setdefault("pdm", {"rollouts": 0})
-                pdm["prefetched"] = pdm.get("prefetched", 0) + 1
-            return batch
-
-        SimWAMGRPOTrainer._next_batch = _next_batch
-    elif prefetch not in _OFF:
-        # A few tokens' metric caches take 0.3-0.6 s to load (lzma + unpickle, in all workers at once), and the
-        # rollout then waits for them (the other rank too). The batch after the current one is fetched one call
-        # early, its token's cache is loaded into every worker while the current batch trains (see collect), and
-        # the epoch / batch counters are kept as if it had not been fetched yet.
+    prefetch = _switch("pdm_prefetch")
+    if prefetch:
+        # Some metric caches take 0.3-0.6 s to load. The next batch is fetched one call early and its caches are
+        # loaded into every worker while the current batch trains (see collect); the epoch / batch counters are
+        # kept as if it had not been fetched yet.
         _PDM_PREFETCH["on"] = True
         next_orig = SimWAMGRPOTrainer._next_batch
 
@@ -2142,26 +1767,7 @@ def install_overlap_reward_logprobs() -> None:
             ]
             _PDM_PREFETCH["warm_t"] = time.time()
             pdm["prefetched"] = pdm.get("prefetched", 0) + 1
-        reward.last_num_total = len(tokens)
-        reward.last_num_missing = 0
-        reward.last_num_failed = 0
-        reward._true_pdms, reward._submetric_rows = [], []
-        nan_row = {name: float("nan") for name in _SUBMETRIC_COLUMNS}
-        rewards = []
-        for token, res in zip(tokens, results):
-            if res[0] == "ok":
-                reward._true_pdms.append(res[2])
-                reward._submetric_rows.append(res[3])
-                rewards.append(res[1])
-                continue
-            if res[0] == "missing":
-                reward.last_num_missing += 1
-            else:
-                reward.last_num_failed += 1
-                logger.warning("PDM scoring failed for token %s: %s", token, res[1])
-            rewards.append(reward.failure_reward)
-            reward._submetric_rows.append(dict(nan_row))
-        return torch.tensor(rewards, device=device, dtype=torch.float32)
+        return _pdm_rewards(reward, tokens, results, device)
 
     @torch.no_grad()
     def _rollout(self, model, batch):
@@ -2289,22 +1895,5 @@ def enable_lumen(model, spec: str):
             applied.append(key)
         except Exception as exc:  # noqa: BLE001 - one flag failing keeps the others
             logger.warning("%s failed (%s); that op stays on torch", key, exc)
-    if "aiter_conv" in applied:
-        from torch import nn
-
-        convs = [m for m in model.modules() if isinstance(m, (nn.Conv2d, nn.Conv3d))]
-        bound = [m for m in convs if getattr(m._conv_forward, "_lumen_conv", False)]
-        n3 = sum(isinstance(m, nn.Conv3d) for m in bound)
-        logger.info(
-            "aiter_conv bound %d Conv3d and %d Conv2d of %d convolutions",
-            n3,
-            len(bound) - n3,
-            len(convs),
-        )
-        if n3 == 0 and any(isinstance(m, nn.Conv3d) for m in convs):
-            logger.warning(
-                "aiter_conv is on but no Conv3d is bound; every Conv3d stays on torch"
-            )
-    _log_coverage(model)
     logger.info("Lumen enabled on SimWAM: %s (mask fallback %s)", applied, fallback)
     return model
