@@ -165,6 +165,8 @@ class EngineArgs:
     dynamic_chunking_min_chunk_size: int = 4096
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
+    preemption_mode: str = "recompute"
+    swap_space_gib: float = 0.0
     max_num_seqs: int = 512
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
@@ -829,6 +831,23 @@ class EngineArgs:
             "the fixed prefill cost times the decode batch, fitted from measured "
             "step times; on DP=1, PP=1 it enables the delayer as a positive "
             "interval does.",
+        )
+        parser.add_argument(
+            "--preemption-mode",
+            choices=["recompute", "repull", "swap"],
+            default="recompute",
+            help="What a decode preempted for KV room does. 'recompute' "
+            "(default) frees its blocks and prefills it again later. 'swap' "
+            "copies its KV blocks and per-request state to pinned host memory "
+            "(--swap-space-gib per rank) and resumes it exactly, falling back "
+            "to recompute when the host pool is full. 'repull' (P/D decode) "
+            "has the producer transfer it again.",
+        )
+        parser.add_argument(
+            "--swap-space-gib",
+            type=float,
+            default=0.0,
+            help="Pinned host memory per rank for --preemption-mode swap, GiB.",
         )
         parser.add_argument(
             "--mark-trace",
