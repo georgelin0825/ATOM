@@ -13,6 +13,7 @@ from types import CodeType, FunctionType, SimpleNamespace
 
 import pytest
 import torch
+
 from atom.plugin.sglang.patches import qwen4_exp_target_argmax_patch as patch
 
 # A small external caller lets CPU CI exercise isolation without installing
