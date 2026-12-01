@@ -38,13 +38,13 @@ from dataclasses import dataclass
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.meta import capture_user_location
-from flydsl.expr.typing import T, Int32, Int64
+from flydsl.expr.typing import Int32, Int64, T
 
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import layer as kl
@@ -107,10 +107,9 @@ from atom.mono.device.ops import (
     traced,
     uniform,
 )
-from atom.mono.plan.execution import WAVES
 from atom.mono.device.stamps import stamp_begin
 from atom.mono.plan.build_key import key_tuple
-from atom.mono.plan.execution import BLOCKS, THREADS, first_task
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
 
@@ -410,7 +409,7 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
     sym, peers, numa_word = fresh_s64(sym), fresh_s64(peers), fresh_s64(numa_word)
     rank, layer = fresh_s32(rank), fresh_s32(layer)
     post_layer, moe_layer = fresh_s32(post_layer), fresh_s32(moe_layer)
-    k1_args = lambda: attn_pre_args(  # noqa: E731
+    k1_args = lambda: attn_pre_args(
         k1_res_in, k1_pend, k1_post_in, k1_comb_in, k1_pre_in, k1_hc_fn,
         k1_hc_scale, k1_hc_base, k1_attn_w, k1_wqkv, k1_wqkv_s, k1_qn_w, k1_kvn_w,
         k1_wqb, k1_wqb_s, k1_cos, k1_sin, k1_pos, k1_ring, k1_ring_scale,
@@ -515,9 +514,9 @@ def _iter(C, ltab, it, tid, bid, lds, tls, pnd_off, shared, tail, nlay):
         # the other ranks' normed rows gathered for the MoE
         cb["tok_par"] = True
         cb["gather_x"] = lambda t: gather_x(cb, t)
-        after_norm = lambda t: publish_x_tok_par(ca, cb, t)  # noqa: E731
+        after_norm = lambda t: publish_x_tok_par(ca, cb, t)
     else:
-        after_norm = lambda t: publish_x(ca, cb, t)  # noqa: E731
+        after_norm = lambda t: publish_x(ca, cb, t)
     if const_expr(rs.router_reads_seam):
         cb["dot_norm"] = seam_dot_norm(ca)
     stamp_begin(timeline, tls, tid, TL_POINTS)
@@ -650,20 +649,20 @@ def build_layer_run(rkey: RunBuild):
     pnd_off = layout_1["pnd"][0]
     own = k1.SLICES // pre.tp
     ranks = rs.dims.ranks
-    C = dict(
-        key=key,
-        pre=pre,
-        post=post,
-        s=s,
-        timeline=timeline,
-        key_a=key_a,
-        key_b=key_b,
-        rs=rs,
-        layout_1=layout_1,
-        layout=layout,
-        layout_a=layout_a,
-        layout_b=layout_b,
-    )
+    C = {
+        "key": key,
+        "pre": pre,
+        "post": post,
+        "s": s,
+        "timeline": timeline,
+        "key_a": key_a,
+        "key_b": key_b,
+        "rs": rs,
+        "layout_1": layout_1,
+        "layout": layout,
+        "layout_a": layout_a,
+        "layout_b": layout_b,
+    }
 
     @fx.struct
     class Stamps:

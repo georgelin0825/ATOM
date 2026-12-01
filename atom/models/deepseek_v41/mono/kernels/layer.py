@@ -87,9 +87,9 @@ from atom.models.deepseek_v41.mono.kernels.moe import (
     moe_context,
     moe_smem,
     run_moe,
+    stage_lds,
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import route_shape
-from atom.models.deepseek_v41.mono.kernels.moe import stage_lds
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
     CM_DEV,

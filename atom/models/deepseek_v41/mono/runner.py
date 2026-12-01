@@ -71,8 +71,8 @@ from atom.models.deepseek_v41.mono.kernels import debug as kernel_debug
 from atom.models.deepseek_v41.mono.kernels import draft_ctx as dc
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
-from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims, kvrow_bytes
 from atom.models.deepseek_v41.mono.kernels.index_query import (

@@ -41,8 +41,10 @@ dequantized by their group's code (exact in bf16) into the same bf16 tiles.
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.deepseek_v41.mono import attention_plan as aplan
 from atom.models.deepseek_v41.mono import index_plan as ip
@@ -81,9 +83,6 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.sync import Quad
 from atom.mono.plan.execution import BLOCKS, THREADS
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
-from flydsl.expr.typing import as_ir_value
 
 CH, CHUNKS = aplan.CH, aplan.CHUNKS  # keys a chunk, chunks a token
 BK = 16  # keys a score wave (an MFMA's 16 rows)
