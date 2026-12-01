@@ -62,18 +62,21 @@ def test_unscored_shared_experts_route_like_none(topK, gpu):
 
 
 @pytest.mark.parametrize(
-    "arch,cus,max_rows",
+    "arch,cus,qwen_rows,other_rows",
     [
-        ("gfx950", 256, 5120),
-        ("gfx950", 128, 2560),
-        ("gfx942", 304, None),
-        ("gfx1250", 256, None),
+        ("gfx950", 256, 5120, 5120),
+        ("gfx950", 128, 2560, 2560),
+        ("gfx942", 80, 4, None),
+        ("gfx942", 79, None, None),
+        ("gfx942", 81, None, None),
+        ("gfx942", 304, None, None),
+        ("gfx1250", 256, None, None),
     ],
 )
-def test_cutoff_counts_the_cus(arch, cus, max_rows, topK, gpu):
+def test_cutoff_counts_the_cus(arch, cus, qwen_rows, other_rows, topK, gpu):
     gpu(arch, cus)
-    assert topK.triton_topk_softmax_rows(512, 10, True, 1, "sigmoid") == max_rows
-    assert topK.triton_topk_softmax_rows(32, 4, True, 0, None) == max_rows
+    assert topK.triton_topk_softmax_rows(512, 10, True, 1, "sigmoid") == qwen_rows
+    assert topK.triton_topk_softmax_rows(32, 4, True, 0, None) == other_rows
 
 
 @pytest.mark.parametrize(
@@ -95,7 +98,11 @@ def test_cutoff_counts_the_cus(arch, cus, max_rows, topK, gpu):
         ({"input_stride": 2}, "aiter"),
         ({"weight_stride": 2}, "aiter"),
         ({"id_stride": 2}, "aiter"),
+        ({"cus": 304}, "aiter"),
+        ({"cus": 40}, "aiter"),
         ({"arch": "gfx950"}, "triton"),
+        ({"arch": "gfx950", "dtype": "float16"}, "triton"),
+        ({"arch": "gfx950", "dtype": "float32"}, "triton"),
         ({"arch": "gfx1250"}, "aiter"),
     ],
 )
@@ -105,7 +112,7 @@ def test_gfx942_smallm_dispatch_preserves_shared_storage_and_valid_rows(
     import aiter
     import torch
 
-    gpu(case.get("arch", "gfx942"), 304)
+    gpu(case.get("arch", "gfx942"), case.get("cus", 80))
     rows = case.get("rows", 4)
     width = case.get("width", 513)
     input_stride = case.get("input_stride", 1)

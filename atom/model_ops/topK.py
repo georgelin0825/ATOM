@@ -221,7 +221,7 @@ def reassign_gathered_shared_ids(layer, topk_ids: torch.Tensor) -> None:
 
 
 # Rows per CU up to which `triton_topk_softmax` is faster than AITER's
-# `topk_softmax`, measured per architecture; others run AITER.
+# `topk_softmax`, measured on gfx950.
 TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU = {"gfx950": 20}
 
 
@@ -232,11 +232,17 @@ def triton_topk_softmax_rows(
     renormalize: bool,
     num_fused_shared_experts: int = 0,
     fused_shared_experts_scoring_func: str | None = None,
+    *,
+    small_rows_compatible: bool = True,
 ) -> int | None:
     """The most rows a `rocm_aiter_topk_softmax` launch of this routing runs
     `triton_topk_softmax` for; None: always AITER. The shapes are those of
     AITER's fused `topkGatingSoftmax` from top-4 up (at top-1 / top-2 Triton is
     slower near the cutoff) and from 32 experts, the fewest measured for speed.
+    On gfx942 the only measured cutoff is four rows with 80 CUs, for
+    normalized top-10 over 512 experts and one sigmoid-scored shared expert.
+    The caller supplies small_rows_compatible for nonempty BF16 input and
+    unit last strides; other CU counts retain AITER until measured.
     Under RapidServe's CU masks it counts the smallest stream's CUs.
     `get_cu_num()` ignores an `HSA_CU_MASK` set outside ATOM; set `CU_NUM`
     then."""
@@ -250,8 +256,19 @@ def triton_topk_softmax_rows(
         and num_shared in (0, 1, 2, 4, 8)
     ):
         return None
-    per_cu = TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU.get(get_gfx_runtime())
-    if per_cu is None:
+    arch = get_gfx_runtime()
+    per_cu = TRITON_TOPK_SOFTMAX_MAX_ROWS_PER_CU.get(arch)
+    if arch == "gfx942":
+        if not (
+            small_rows_compatible
+            and num_experts == 512
+            and topk == 10
+            and renormalize
+            and num_shared == 1
+            and scoring_func == "sigmoid"
+        ):
+            return None
+    elif per_cu is None:
         return None
     cus = get_cu_num()
     config = get_current_atom_config()
@@ -263,6 +280,9 @@ def triton_topk_softmax_rows(
         # A prefill stream gets fraction f of the CUs, its decode stream the rest.
         fractions = RapidServeModelRunner._CU_POOL_FRACTIONS
         cus = round(cus * min(min(f, 1 - f) for f in fractions))
+    if arch == "gfx942":
+        # Do not extrapolate the MI308X measurements to 304-CU gfx942 devices.
+        return 4 if cus == 80 else None
     return per_cu * cus
 
 
@@ -301,24 +321,14 @@ def rocm_aiter_topk_softmax_impl(
         renormalize,
         num_scored_shared,
         fused_shared_experts_scoring_func,
+        small_rows_compatible=(
+            token > 0
+            and gating_output.dtype == torch.bfloat16
+            and gating_output.stride(-1) == 1
+            and topk_weights.stride(-1) == 1
+            and topk_ids.stride(-1) == 1
+        ),
     )
-    # On gfx942 this small-row geometry has lower graph replay latency with
-    # the existing Triton kernel. Keep this bounded to the measured BF16
-    # shared-expert case; other inputs retain the existing dispatch.
-    if (
-        get_gfx_runtime() == "gfx942"
-        and 0 < token <= 4
-        and gating_output.dtype == torch.bfloat16
-        and gating_output.shape[1] == 513
-        and topk == 10
-        and renormalize
-        and num_fused_shared_experts == 1
-        and fused_shared_experts_scoring_func == "sigmoid"
-        and gating_output.stride(-1) == 1
-        and topk_weights.stride(-1) == 1
-        and topk_ids.stride(-1) == 1
-    ):
-        triton_max_rows = 4
     if fused_shared_experts_scoring_func is None:
         fused_shared_experts_scoring_func = ""
         fused_shared_experts_for_kernel = 0
