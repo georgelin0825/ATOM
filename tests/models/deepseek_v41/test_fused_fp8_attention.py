@@ -15,6 +15,7 @@ if os.environ.get("ATOM_REQUIRE_FUSED_ATTENTION_TESTS") == "1":
 else:
     pytest.importorskip("aiter")
 
+from atom.model_ops.attentions.deepseek_v41.backend import DeepseekV41MetadataBuilder
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
@@ -600,8 +601,18 @@ def test_fused_forward_t32_small_heads(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["token", "request"])
-@pytest.mark.parametrize("idle", [False, True])
+@pytest.mark.parametrize(
+    "kind,idle",
+    [
+        ("token", False),
+        ("token", True),
+        ("request", False),
+        ("request", True),
+        ("tp_prefill", False),
+        ("dpa_prefill", False),
+        ("dpa_prefill", True),
+    ],
+)
 def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
     case = fused_factory(64, slots=8)
     model, cache, rope = case.model, case.cache, case.rope
@@ -609,7 +620,45 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
     buffers = metadata_buffers(8, 8, cache.num_pages, "cuda", cache.geometry)
     lengths = () if idle else (3, 5)
     step, _ = make_step(case, lengths, buffers=buffers, running_tokens=8)
+    capture_prefill = kind in ("tp_prefill", "dpa_prefill")
+
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers)
+
+    def set_graph_layout(step):
+        step.prefill_attention_graph = capture_prefill and step.is_prefill
+        step.prefill_attention_conditional = kind == "dpa_prefill"
+        if step.prefill_attention_graph:
+            step.swa_replay_start, step.swa_cached_until = (
+                builder._stage_prefill_replay_layout(
+                    step.request_floors, step.request_cached_until, cache.num_slots
+                )
+            )
+
+    set_graph_layout(step)
     held_steps = [step]
+
+    # Device counters replay with the actual norm/window and AITER calls;
+    # host flags distinguish those captured launches from an eager fallback.
+    from atom.model_ops.attentions.deepseek_v41 import cache as cache_module
+    from atom.models.deepseek_v41 import attention
+
+    launches = torch.zeros(2, dtype=torch.int32, device="cuda")
+    host_calls = []
+
+    def track(module, name, index):
+        original = getattr(module, name)
+
+        def tracked(*args, **kwargs):
+            host_calls.append((index, torch.cuda.is_current_stream_capturing()))
+            launches[index].add_(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, tracked)
+
+    if capture_prefill:
+        track(cache_module, "norm_rope_quant_window", 0)
+        track(attention, "fused_sparse_attn_v41_paged_2src", 1)
     ctx = SimpleNamespace(
         in_hipgraph=False,
         main_stream=torch.cuda.current_stream(),
@@ -626,30 +675,34 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         return model(hidden, None, cache, live, rope)
 
     hidden = torch.randn(1, 8, 256, device="cuda", dtype=torch.bfloat16)
-    graph = TokenGraph() if kind == "token" else ReqGraph()
+    graph = ReqGraph() if kind == "request" else TokenGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         ctx.main_stream = stream
+        ctx.in_hipgraph = capture_prefill
         for _ in range(3):
             restore_windows(cache, case.initial)
             forward(hidden)
         restore_windows(cache, case.initial)
         ctx.in_hipgraph = True
+        host_calls.clear()
         graph.record(forward, (hidden,), {}, key="attention", phase="prefill")
+        if capture_prefill:
+            assert host_calls == [(0, True), (1, True)]
         ctx.in_hipgraph = False
     torch.cuda.current_stream().wait_stream(stream)
     ctx.main_stream = torch.cuda.current_stream()
     try:
         phases = [(True, lengths), (True, lengths)]
-        if kind == "token":
+        if kind != "request":
             phases += [
                 (True, (8,)),
                 (True, (3, 5)),
                 (True, (4, 4)),
-                (False, (1,) * 8),
-                (True, ()),
             ]
+            if kind != "tp_prefill":
+                phases += [(False, (1,) * 8), (True, ()), (True, (2, 6))]
         previous = None
         for i, (prefill, lengths) in enumerate(phases):
             step, _ = make_step(
@@ -663,15 +716,25 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             )
             held_steps.append(step)
             assert step.slots.data_ptr() == case.slot_ids.data_ptr()
+            if capture_prefill and prefill and lengths and i == 3:
+                step.request_cached_until[0] = step.requests[0].position + 2
+            set_graph_layout(step)
             ctx.attn_metadata.step = step
             ctx.context.is_prefill = prefill
             fresh = torch.randn_like(hidden)
             restore_windows(cache, case.initial)
+            host_calls.clear()
+            launches.zero_()
             actual = graph.replay(
                 (fresh,), {}, key="attention", phase="prefill"
             ).clone()
             actual_cache = window_bytes(cache)
+            if capture_prefill:
+                assert launches.tolist() == [int(bool(lengths))] * 2
+                assert host_calls == ([] if prefill else [(0, False), (1, False)])
             restore_windows(cache, case.initial)
+            # Independent oracle: staged history and a deferred SWA write.
+            step.prefill_attention_graph = False
             expected = forward(fresh)
             if lengths:
                 assert_output(actual, expected)

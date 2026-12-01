@@ -667,7 +667,11 @@ class Attention(nn.Module):
                 query.shape[:-2].numel(), query.device
             )
             # Both graph and eager callbacks accept the scale as bytes.
-            outputs = dict(rope=rope, out=x_fp8, out_scale=x_scale.view(torch.uint8))
+            outputs = {
+                "rope": rope,
+                "out": x_fp8,
+                "out_scale": x_scale.view(torch.uint8),
+            }
             if prefill_graph:
                 source, _ = prefill_window_views(
                     step, cache.geometry.head_dim, cache.geometry.ring_slots
@@ -693,7 +697,7 @@ class Attention(nn.Module):
     def _prepare_fused_attention(
         self, q, kv, cache, step, rope, queries, prefill_graph
     ):
-        """Graph-owned Q planes; request-dependent KV destinations stay live."""
+        """Write graph-owned Q planes and stage KV at the live or bucket width."""
         qr = torch.empty_like(q, dtype=FP8_DTYPE)
         qr_scale = torch.empty(
             (*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8, device=q.device
@@ -706,13 +710,13 @@ class Attention(nn.Module):
             )
         else:
             prepare = self._prepare_fused_attention_live
-        prepare(q, kv, qr, qr_scale, cache, step, rope, queries)
+        prepare(q, kv, qr, qr_scale, cache, step, rope, queries, prefill_graph)
         return qr, qr_scale.view(torch.float8_e8m0fnu)
 
     def _prepare_fused_attention_rows(
-        self, q, kv, qr, qr_scale, cache, step, rope, queries
+        self, q, kv, qr, qr_scale, cache, step, rope, queries, prefill_graph
     ):
-        graph = _use_prefill_graph(step, queries)
+        graph = prefill_graph and _use_prefill_graph(step, queries)
         if not step.requests and not graph:
             self._zero_mxfp8(qr, qr_scale)
             return
