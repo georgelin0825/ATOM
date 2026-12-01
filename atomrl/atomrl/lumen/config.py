@@ -75,6 +75,7 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "attn_quant_type": ("lumen_fp8_quant_type",),
     "lumen_norm": ("lumen_norm",),
     "hf_attn_patch": ("hf_attn_patch",),
+    "hf_attn_mask_fallback": ("hf_attn_mask_fallback",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
     "dit_sdpa_efficient": ("lumen_dit_sdpa_efficient",),
@@ -168,6 +169,9 @@ class LumenConfig:
 
     # -- Tier 2: Attention patching --
     hf_attn_patch: bool = False
+    # With hf_attn_patch: bool keep-masks become additive biases and masked
+    # calls that need a gradient stay on PyTorch SDPA.
+    hf_attn_mask_fallback: bool = False
 
     # -- Tier 2: Linear GEMM patching (BF16) --
     lumen_linear: bool = False
@@ -533,7 +537,7 @@ class LumenConfig:
         """Monkey-patch ``F.scaled_dot_product_attention`` with AITER attention."""
         from atomrl.lumen.ops.attention.hf_patch import patch_sdpa
 
-        patch_sdpa()
+        patch_sdpa(mask_fallback=self.hf_attn_mask_fallback)
 
     @staticmethod
     def _auto_tune_bf16_gemm(model) -> None:
@@ -760,6 +764,8 @@ class LumenConfig:
             parts.append("lumen_norm")
         if self.hf_attn_patch:
             parts.append("hf_attn_patch")
+            if self.hf_attn_mask_fallback:
+                parts.append("hf_attn_mask_fallback")
         if self.lumen_linear:
             parts.append("lumen_linear")
         if self.aiter_conv:
