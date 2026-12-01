@@ -41,8 +41,10 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
 # always builds the `[down | inject]` weight and the decoder layer always defers the
 # combine into the next mix. `mix`/`combine` stay for the MTP drafter, which mixes and
 # combines in two separate calls.
-# Up to this many tokens the two fused kernels beat norm + GEMMs; each row
-# re-reads the (cache resident) weights, so the cost grows with the batch.
+# General small-row cutoff: each row re-reads the cache-resident weights.
+# The separately gated gfx942 BF16 M4 shape below also uses hc_rows based on
+# operator measurements. Its prior model test regressed TPOT by 0.68%;
+# a same-node main/head batch-4 comparison is still needed.
 HC_ROWS_MAX = 2
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
