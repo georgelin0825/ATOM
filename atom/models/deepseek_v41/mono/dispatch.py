@@ -97,12 +97,11 @@ class MonoDecodeModel(nn.Module):
     and its verify head the mono LM head launch (``MonoVerifyHead``).
 
     Under an in-place weight update (``weight_updater``): the parameters are
-    ``model``'s, named as ``model`` names them (``weight_sync_target``);
+    ``model``'s, named as ``model`` names them (``_orig_mod``);
     ``mono_derived`` holds the deployment's derived weights and its bound
     paths' weight-update audits (``weight_refresh``), every runner under this
-    wrapper (the draft's too) registering into it, and answers the update's
-    hooks (``weight_update_refusal`` before it writes, ``after_weight_update``
-    once it has)."""
+    wrapper (the draft's too) registering into it, and is rebuilt in place by
+    ``after_weight_update`` once the update has written."""
 
     def __init__(
         self,
@@ -142,20 +141,18 @@ class MonoDecodeModel(nn.Module):
         self.verify_head = MonoVerifyHead(self.serves_step, lambda: self._mono.runner)
 
     @property
-    def weight_sync_target(self) -> nn.Module:
-        """The model whose parameters a weight update writes, by its names."""
+    def _orig_mod(self) -> nn.Module:
+        """The model whose parameters an in-place weight update writes, under
+        its own names: the rollout updater looks through a wrapper by
+        ``_orig_mod`` (``weight_updater._unwrap_once``, torch.compile's name
+        for what it wraps)."""
         return self.model
 
-    def weight_update_refusal(self) -> str | None:
-        """Why an in-place weight update would leave a mono launch reading a
-        stale copy (a bound path whose audit failed), or None."""
-        return self.mono_derived.refusal()
-
-    def after_weight_update(self, changed) -> None:
-        """Re-derive, in place, the derived weights whose sources ``changed``
-        (the parameters the update wrote; None: all) overlap: every address
-        kept, so captured graphs and hi's pointer tables stay valid."""
-        report = self.mono_derived.rebuild(changed)
+    def after_weight_update(self) -> None:
+        """Re-derive every derived weight in place, once an in-place weight
+        update has written (``weight_updater``): every address kept, so
+        captured graphs and hi's pointer tables stay valid."""
+        report = self.mono_derived.rebuild()
         if report.rebuilt:
             logger.info(
                 "V4.1 mono: %d derived weights rebuilt in place in %.1f ms",

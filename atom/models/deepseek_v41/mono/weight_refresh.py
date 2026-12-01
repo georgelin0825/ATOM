@@ -24,15 +24,15 @@ path declares every weight pointer it hands a launch (its non-weight pointers
 -- scratch, activations, mailboxes, the KV cache -- are the launch's other
 arguments) and ``DerivedWeights.audit`` classifies each: a pointer that is
 neither in place nor derived is a refusal naming it. Under a runner that takes
-weight updates (``strict``) the refusal turns that path off at bind; under any
-other the verdict is kept for ``weight_update_refusal``, which a writer asks
-before it writes.
+weight updates (``strict``: one with ``update_weights``, the only kind a sync
+reaches) the refusal turns that path off at bind; under any other it is only
+logged.
 
-The routing wrapper (``dispatch.MonoDecodeModel``) answers the update path's
-model hooks with this registry: ``weight_update_refusal()`` before a sync
-writes, ``after_weight_update(changed)`` once it has (``weight_updater``).
-Rebuilds run once per update, never per step: re-deriving every copy each step
-would cost hi about 3 GB of traffic a step.
+The routing wrapper (``dispatch.MonoDecodeModel``) rebuilds every registered
+entry from its ``after_weight_update()``, which the rollout sync calls once its
+writes are done (``weight_updater``). Rebuilds run once per update, never per
+step: re-deriving every copy each step would cost hi about 3 GB of traffic a
+step.
 """
 
 from __future__ import annotations
@@ -127,12 +127,6 @@ class DerivedWeight:
     dests: Mapping[str, torch.Tensor]
     rebuild: Callable[[], None]
 
-    def reads_any(self, changed: list[tuple[int, int]]) -> bool:
-        """Whether a source overlaps any of the ``changed`` byte ranges."""
-        return any(
-            _overlaps(byte_span(src), span) for src in self.sources for span in changed
-        )
-
 
 @dataclass(frozen=True)
 class RebuildReport:
@@ -149,7 +143,7 @@ class DerivedWeights:
 
     ``strict``: the deployment's runner takes weight updates (``deployment.
     _takes_weight_updates``), so an audit that fails refuses the path it audits
-    (``MonoUnsupported``, raised from its bind) instead of only being kept."""
+    (``MonoUnsupported``, raised from its bind) instead of only being logged."""
 
     strict: bool = False
     entries: list[DerivedWeight] = field(default_factory=list)
@@ -194,7 +188,7 @@ class DerivedWeights:
         ``params`` (the parameters of every model the path reads) and the
         registered destinations; the derived entries' sources must lie in
         ``params`` too. Returns the refusal (None: every pointer is in place or
-        derived), recorded for ``refusal``; raised as ``MonoUnsupported`` when
+        derived), recorded in ``audits``; raised as ``MonoUnsupported`` when
         ``strict``."""
         in_params = _Spans()
         for i, p in enumerate(params):
@@ -239,9 +233,7 @@ class DerivedWeights:
         if why is not None:
             if self.strict:
                 raise MonoUnsupported(f"weight-update audit: {why}")
-            logger.info(
-                "mono weight-update audit, kept for weight_update_refusal: %s", why
-            )
+            logger.info("mono weight-update audit (not strict, logged only): %s", why)
         else:
             logger.info(
                 "mono weight-update audit: %s: %d weight pointers, %d in place, "
@@ -267,19 +259,14 @@ class DerivedWeights:
         self.audits[path] = why
         if self.strict:
             raise MonoUnsupported(f"weight-update audit: {why}")
-        logger.info("mono weight-update audit, kept for weight_update_refusal: %s", why)
+        logger.info("mono weight-update audit (not strict, logged only): %s", why)
 
-    def refusal(self) -> str | None:
-        """The first bound path's audit refusal, None when every one passed."""
-        return next((why for why in self.audits.values() if why is not None), None)
-
-    def rebuild(self, changed: Iterable[torch.Tensor] | None = None) -> RebuildReport:
-        """Re-derive, in place, every entry that reads any of the ``changed``
-        tensors (None: every entry). Each destination keeps its address."""
-        spans = None if changed is None else [byte_span(t) for t in changed]
-        selected = [e for e in self.entries if spans is None or e.reads_any(spans)]
+    def rebuild(self) -> RebuildReport:
+        """Re-derive every entry in place, each destination at its address:
+        once per update, so every entry rather than only those whose sources
+        the update wrote (hi's packs, about 3 GB, a few milliseconds)."""
         t0 = time.perf_counter()
-        for entry in selected:
+        for entry in self.entries:
             addresses = {k: v.data_ptr() for k, v in entry.dests.items()}
             entry.rebuild()
             moved = [k for k, v in entry.dests.items() if v.data_ptr() != addresses[k]]
@@ -288,51 +275,8 @@ class DerivedWeights:
                     f"derived weight {entry.name}: its rebuild moved {moved}; a "
                     f"pointer table or captured graph still holds the old address"
                 )
-        if selected and torch.cuda.is_available():
+        if self.entries and torch.cuda.is_available():
             torch.cuda.synchronize()
-        return RebuildReport(tuple(e.name for e in selected), time.perf_counter() - t0)
-
-
-def registries_of(model) -> list[DerivedWeights]:
-    """The ``DerivedWeights`` of every V4.1 mono deployment in ``model``'s
-    module tree (a routing wrapper's ``mono_derived``), each once."""
-    found: list[DerivedWeights] = []
-    modules = getattr(model, "modules", None)
-    for module in modules() if callable(modules) else ():
-        registry = module.__dict__.get("mono_derived")
-        if isinstance(registry, DerivedWeights) and not any(
-            registry is r for r in found
-        ):
-            found.append(registry)
-    return found
-
-
-def weight_update_refusal(model) -> str | None:
-    """Why an in-place weight update of ``model`` would leave a mono launch
-    reading stale weights (a bound path whose audit failed), or None. Ask it
-    before writing anything."""
-    for registry in registries_of(model):
-        why = registry.refusal()
-        if why is not None:
-            return why
-    return None
-
-
-def rebuild_after_weight_update(
-    model, changed: Iterable[torch.Tensor] | None = None
-) -> RebuildReport:
-    """Re-derive, in place, the V4.1 mono derived weights of ``model`` whose
-    sources overlap the ``changed`` tensors (None: every one) -- what a weight
-    writer has rebuilt once its writes are done (the rollout sync at its last
-    bucket, through the wrapper's ``after_weight_update``; a weight-cache
-    daemon's ``load``). The caller has waited for
-    the device's readers (a replay still in flight would read a half-written
-    buffer) and refused the update first if ``weight_update_refusal`` said so.
-    Collective-free: every rank re-derives its own buffers from its own
-    parameters."""
-    changed = None if changed is None else list(changed)
-    reports = [registry.rebuild(changed) for registry in registries_of(model)]
-    return RebuildReport(
-        tuple(name for r in reports for name in r.rebuilt),
-        sum(r.seconds for r in reports),
-    )
+        return RebuildReport(
+            tuple(e.name for e in self.entries), time.perf_counter() - t0
+        )

@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Which deployments and which steps the DeepSeek-V4.1 mono decode takes."""
+"""Which deployments and which steps the DeepSeek-V4.1 mono decode takes, and the weights its launches read.
+
+Under in-place weight updates the layer kernel's launches read every weight in place: the compressor its bf16 norms,
+the draft's context write each stage's own ``wkv`` rows (not DSpark's fused copy), the Engram gate ``q_weight`` and
+``k_weight`` (not ``EngramOp.gate_weight``); its runner's audit refuses, under a runner that takes weight updates, a
+weight it holds that is neither a parameter nor registered, and its draft runner one taking DSpark's cached noise row;
+the routing wrapper hands the rollout sync the model (``_orig_mod``) and rebuilds the registry after it.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import gpu_stack_import
+from torch import nn
 
 pytest.importorskip("aiter")
 
@@ -16,7 +25,12 @@ from atom.models.deepseek_v41.mono import config as mono_config
 from atom.models.deepseek_v41.mono import dispatch
 from atom.models.deepseek_v41.mono import weights as mono_weights
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.models.deepseek_v41.mono.weight_refresh import (
+    DerivedWeights,
+    ParameterStorage,
+)
 from atom.mono.runtime import deployment
+from atom.mono.runtime.consensus import MonoUnsupported
 
 
 class _Mode:
@@ -581,3 +595,201 @@ def test_only_mega_reads_routed_experts_outside_the_parameters():
     assert Mxfp4MoEMethod.routed_expert_copies(None, layer) == {}
     copies = MegaMxfp4MoEMethod.routed_expert_copies(None, layer)
     assert copies == {n: getattr(layer, m) for n, m in zip(names, mega)}
+
+
+# ---- the weights the layer kernel's launches read, under in-place weight updates
+
+FP8, E8M0, BF16 = torch.float8_e4m3fn, torch.float8_e8m0fnu, torch.bfloat16
+HIDDEN, KV_DIM, Q_LORA = 5120, 512, 1280
+
+
+def _fp8(rows: int, cols: int, fill: int = 0):
+    w = torch.full((rows, cols), fill, dtype=torch.uint8).view(FP8)
+    w.is_shuffled = True
+    return nn.Parameter(w, requires_grad=False)
+
+
+def _e8m0(rows: int, cols: int):
+    return nn.Parameter(
+        torch.full((rows, cols), 127, dtype=torch.uint8).view(E8M0), False
+    )
+
+
+class _CtxStage(nn.Module):
+    """A draft stage's attention: ``wqkv_a`` = [wq_a; wkv] and the KV rows' view (``wkv_shard``)."""
+
+    def __init__(self, layer_id: int, rmsnorm) -> None:
+        super().__init__()
+        self.wqkv_a = nn.Module()
+        self.wqkv_a.weight = _fp8(Q_LORA + KV_DIM, HIDDEN, layer_id)
+        self.wqkv_a.weight_scale = _e8m0((Q_LORA + KV_DIM) // 32, HIDDEN // 32)
+        self.kv_norm = rmsnorm(KV_DIM, 1e-6)
+        self.kv_norm.weight.data = self.kv_norm.weight.data.to(BF16)
+        self.spec = SimpleNamespace(layer_id=layer_id)
+        rows = self.wqkv_a.weight.data.narrow(0, Q_LORA, KV_DIM)
+        rows.is_shuffled = True
+        scale = self.wqkv_a.weight_scale.data.narrow(0, Q_LORA // 32, KV_DIM // 32)
+        # a view, as ``LinearBase.shard_view`` makes it: kept out of ``_modules``
+        object.__setattr__(
+            self,
+            "wkv_shard",
+            SimpleNamespace(
+                weight=rows, weight_scale=scale, native_a8_group_rows=32, bias=None
+            ),
+        )
+
+
+class _CtxDraft(nn.Module):
+    """DSpark's draft as the context write reads it: without the fused caches (any use would raise)."""
+
+    def __init__(self, rmsnorm, dc) -> None:
+        super().__init__()
+        self.stages = nn.ModuleList(_CtxStage(40 + s, rmsnorm) for s in range(3))
+        stage0 = nn.Module()
+        stage0.main_proj = nn.Module()
+        stage0.main_proj.weight = _fp8(HIDDEN, dc.K_PROJ)
+        stage0.main_proj.weight_scale = _e8m0(HIDDEN // 32, dc.K_PROJ // 32)
+        stage0.main_proj.bias = None
+        stage0.main_norm = rmsnorm(HIDDEN, 1e-6)
+        stage0.main_norm.weight.data = stage0.main_norm.weight.data.to(BF16)
+        self.mtp = nn.ModuleList([stage0])
+        cache = torch.zeros(64, dc.HALF, dtype=BF16)
+        self.rope = SimpleNamespace(cos_cache=cache, sin_cache=cache.clone())
+
+    @property
+    def context_layers(self):
+        return list(self.stages)
+
+    def _context_kv_fusion(self):
+        raise AssertionError("mono read DSpark's fused context KV copy")
+
+    def _draft_kv_tail_fusion(self):
+        raise AssertionError("mono read DSpark's stacked KV tail")
+
+
+def _ctx_draft():
+    dc = gpu_stack_import("atom.models.deepseek_v41.mono.kernels.draft_ctx")
+    rmsnorm = gpu_stack_import("atom.model_ops.layernorm").RMSNorm
+    return _CtxDraft(rmsnorm, dc), dc
+
+
+def test_draft_context_reads_each_stages_own_wkv(monkeypatch):
+    launch = gpu_stack_import("atom.models.deepseek_v41.mono.draft_ctx_launch")
+    draft, dc = _ctx_draft()
+    monkeypatch.setattr(
+        launch, "uncached_bytes", lambda n, dev: torch.zeros(n, dtype=torch.uint8)
+    )
+
+    assert launch.MonoDraftContext._refusal(draft) is None
+    ctx = launch.MonoDraftContext(draft, 8, 6, "cpu")
+
+    for s, stage in enumerate(draft.stages):
+        w, ws = ctx.wkv[s]
+        # the KV rows of the stage's own wqkv_a, in place: one contiguous run of the stored layout
+        assert w.data_ptr() == stage.wqkv_a.weight.data_ptr() + Q_LORA * HIDDEN
+        assert (
+            ws.data_ptr()
+            == stage.wqkv_a.weight_scale.data_ptr() + Q_LORA // 32 * HIDDEN // 32
+        )
+    storage = ParameterStorage(draft)
+    assert all(t in storage for t in ctx.weight_pointers().values())
+    assert set(dc.ABI.names) >= {"wk0", "wk1", "wk2", "wks0", "wks1", "wks2"}
+    assert "wk" not in dc.ABI.names
+    # stages of another layout are refused
+    draft.stages[1].wkv_shard.weight.is_shuffled = False
+    assert "stage 1 wkv" in launch.MonoDraftContext._refusal(draft)
+
+
+def test_engram_gate_reads_q_and_k_in_place():
+    eg = gpu_stack_import("atom.models.deepseek_v41.mono.kernels.engram")
+    launch = gpu_stack_import("atom.models.deepseek_v41.mono.engram_launch")
+    assert {"gate_q", "gate_k"} <= set(eg.ABI.names) and "gate_w" not in eg.ABI.names
+    op = SimpleNamespace(
+        wkv=SimpleNamespace(weight=torch.zeros(4), weight_scale=torch.zeros(4)),
+        q_weight=torch.ones(4, HIDDEN, dtype=BF16),
+        k_weight=torch.ones(4, HIDDEN, dtype=BF16),
+        gate_weight=torch.ones(4, HIDDEN),
+    )
+    engram = launch.MonoEngram.__new__(launch.MonoEngram)
+    engram.blocks = {1: SimpleNamespace(engram=op)}
+    got = engram.weight_pointers()
+    assert (
+        got["engram 1 q_weight"] is op.q_weight
+        and got["engram 1 k_weight"] is op.k_weight
+    )
+    assert not any(t is op.gate_weight for t in got.values())
+
+
+def test_compressor_reads_its_norms_in_place():
+    launch = gpu_stack_import("atom.models.deepseek_v41.mono.compress_launch")
+    ip = gpu_stack_import("atom.models.deepseek_v41.mono.index_plan")
+    comp = SimpleNamespace(
+        ratio=2,
+        wkv_gate=SimpleNamespace(weight=torch.zeros(2 * KV_DIM, HIDDEN, dtype=BF16)),
+        ape=torch.zeros(2, KV_DIM),
+        norm=SimpleNamespace(weight=torch.ones(KV_DIM, dtype=BF16), eps=1e-6),
+    )
+    indexer = SimpleNamespace(
+        wk=SimpleNamespace(weight=torch.zeros(ip.DIM, KV_DIM, dtype=BF16)),
+        k_norm=SimpleNamespace(weight=torch.ones(ip.DIM, dtype=BF16), eps=1e-6),
+    )
+    w = launch.compress_weights(SimpleNamespace(compressor=comp, indexer=indexer))
+    assert w.norm_w is comp.norm.weight and w.k_norm_w is indexer.k_norm.weight
+    # an f32 norm (a model that keeps it so) is not one the launch reads in place: refused
+    comp.norm.weight = comp.norm.weight.float()
+    assert (
+        launch.compress_weights(SimpleNamespace(compressor=comp, indexer=indexer))
+        is None
+    )
+
+
+def test_runner_audit_passes_in_place_weights_and_refuses_a_copy(monkeypatch):
+    runner_module = gpu_stack_import("atom.models.deepseek_v41.mono.runner")
+    monkeypatch.setattr(runner_module, "group_agree", lambda ok, group: ok)
+    model = nn.Linear(4, 4)
+
+    def runner(layer_tensors):
+        r = runner_module.V41MonoDecodeRunner.__new__(runner_module.V41MonoDecodeRunner)
+        r.layers = [SimpleNamespace(layer_id=0, tensors=layer_tensors)]
+        r.derived, r._read_models = DerivedWeights(True), (model, None)
+        return r
+
+    passing = runner(dict(model.named_parameters()))
+    passing._audit_agreed(None)
+    assert set(passing.derived.audits.values()) == {None}
+
+    refused = runner({"weight": model.weight.detach().float().clone()})
+    with pytest.raises(MonoUnsupported, match="layer 0 weight"):
+        refused._audit_agreed(None)
+
+
+def test_draft_runner_refuses_the_cached_noise_row():
+    draft_runner = gpu_stack_import("atom.models.deepseek_v41.mono.draft_runner")
+    runner = draft_runner.DraftMonoRunner.__new__(draft_runner.DraftMonoRunner)
+    runner.derived, runner.embed_peer = DerivedWeights(), None
+    runner._audit()
+    assert any("_noise_row" in (why or "") for why in runner.derived.audits.values())
+
+
+def test_the_wrapper_hands_the_sync_the_model_and_rebuilds_after_it():
+    """``MonoDecodeModel`` to the rollout sync (``weight_updater``): the model's parameters under the model's own
+    names (``_orig_mod``), and every derived weight rebuilt in place once the sync has written.
+    """
+    model, derived = nn.Linear(2, 2), DerivedWeights(strict=False)
+    wrapper = dispatch.MonoDecodeModel(
+        model, None, 1024, False, 0, None, None, derived=derived
+    )
+    assert wrapper.mono_derived is derived
+    assert wrapper._orig_mod is model
+    assert dict(wrapper._orig_mod.named_parameters()).keys() == {"weight", "bias"}
+    packed = (model.weight.detach() * 2).contiguous()
+    derived.register(
+        "w x2",
+        (model.weight,),
+        {"w": packed},
+        lambda: packed.copy_(model.weight.detach() * 2),
+    )
+    with torch.no_grad():
+        model.weight.fill_(3.0)
+    wrapper.after_weight_update()
+    assert torch.equal(packed, torch.full((2, 2), 6.0))

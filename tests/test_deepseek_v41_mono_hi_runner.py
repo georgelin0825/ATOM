@@ -9,12 +9,19 @@
   step's ids from the broadcast ones.
 - The deferrable status wait: an attention builder that advances the step from the device-resident verdict
   (``consumes_device_verdict``) has the runner build it from zero counts and take the status after the target's launch.
+- In-place weight updates (``weight_refresh``): a derived weight is rebuilt in place, its address kept; the bind-time
+  audit passes a pointer in a parameter's storage or a registered derived buffer and names any other, raised under a
+  runner that takes weight updates; the rollout sync names the parameters as the model does (``_orig_mod``) and calls
+  ``after_weight_update()`` once it has written. The hi hook registers what it packs (the aliased plain tensors
+  excluded), its draft context write reads the draft stages' own ``wkv`` packs, its compressor its norms in place, and
+  nothing aliases a buffer ATOM derives at load (``EngramOp.gate_weight``).
 
 Pure Python against stand-ins: no Triton, AITER or FlyDSL."""
 
 import ast
 import inspect
 import textwrap
+import types
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,6 +29,16 @@ import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from conftest import atom_config_double
+from torch import nn
+
+from atom.models.deepseek_v41.mono.weight_refresh import (
+    DerivedWeights,
+    ParameterStorage,
+)
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.rollout.weight_updater import WeightUpdaterMixin
+from atom.utils.selector import Family
 
 
 @pytest.fixture(scope="module")
@@ -350,3 +367,332 @@ def test_set_head_sampling_fills_persistent_buffers_in_place(monkeypatch):
         a is b
         for a, b in zip(bufs, (m.par_row_buf, m.par_work, m.par_last, *m.par_ring_np))
     )
+
+
+# ---- in-place weight updates (``weight_refresh``)
+
+BF16, HIDDEN, KV_DIM = torch.bfloat16, 5120, 512
+
+
+class _Block(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.Parameter(torch.arange(8, dtype=torch.float32), False)
+        self.w = nn.Parameter(torch.arange(32, dtype=torch.float32).view(4, 8), False)
+
+
+class _Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.block = _Block()
+
+
+class _Wrapper(nn.Module):
+    """A routing wrapper as V4.1's ``MonoDecodeModel`` is to the rollout sync: the model under ``_orig_mod``, and an
+    ``after_weight_update()`` that rebuilds its registry."""
+
+    def __init__(self, model, derived) -> None:
+        super().__init__()
+        self.model, self.mono_derived, self.updates = model, derived, 0
+
+    @property
+    def _orig_mod(self):
+        return self.model
+
+    def after_weight_update(self):
+        self.updates += 1
+        self.mono_derived.rebuild()
+
+
+def _packed(block):
+    """A derived copy of ``block.w``: re-laid out (transposed) and re-encoded."""
+    return (block.w.t() * 2).contiguous()
+
+
+def _register(derived, block, packed):
+    return derived.register(
+        "packed w", (block.w,), {"w.p": packed}, lambda: packed.copy_(_packed(block))
+    )
+
+
+def test_a_rebuild_rederives_every_entry_in_place():
+    model, derived = _Model(), DerivedWeights()
+    packed = _packed(model.block)
+    _register(derived, model.block, packed)
+    scaled = model.block.norm * 2
+    derived.register(
+        "norm x2",
+        (model.block.norm,),
+        {"n": scaled},
+        lambda: scaled.copy_(model.block.norm * 2),
+    )
+    addresses = packed.data_ptr(), scaled.data_ptr()
+    model.block.w.data.copy_(torch.full((4, 8), 3.0))
+    model.block.norm.data.fill_(1.0)
+
+    report = derived.rebuild()
+
+    assert report.rebuilt == ("packed w", "norm x2")
+    assert (packed.data_ptr(), scaled.data_ptr()) == addresses
+    assert torch.equal(packed, torch.full((8, 4), 6.0))
+    assert torch.equal(scaled, torch.full((8,), 2.0))
+
+
+def test_a_rebuild_that_moves_its_destination_raises():
+    model, derived = _Model(), DerivedWeights()
+    packed = _packed(model.block)
+
+    def rebuild():
+        packed.data = _packed(model.block)  # a new allocation: the old address dangles
+
+    derived.register("moving", (model.block.w,), {"w.p": packed}, rebuild)
+    with pytest.raises(RuntimeError, match="moved"):
+        derived.rebuild()
+
+
+def test_a_destination_inside_a_source_is_refused():
+    model, derived = _Model(), DerivedWeights()
+    with pytest.raises(ValueError, match="overlaps a source"):
+        derived.register("self", (model.block.w,), {"w": model.block.w[0]}, print)
+
+
+def test_parameter_storage_holds_views_not_copies():
+    model = _Model()
+    storage = ParameterStorage(model, None)
+    assert model.block.w in storage
+    assert model.block.w.view(-1)[3:9] in storage
+    assert model.block.w.t() in storage
+    assert model.block.w.clone() not in storage
+
+
+def test_the_audit_passes_in_place_and_registered_pointers():
+    model, derived = _Model(), DerivedWeights(strict=True)
+    packed = _packed(model.block)
+    _register(derived, model.block, packed)
+    weights = {"norm": model.block.norm, "w rows": model.block.w[1:], "w.p": packed}
+
+    assert derived.audit("path", weights, model.parameters()) is None
+    assert derived.audits == {"path": None}
+
+
+def test_the_audit_names_an_unregistered_copy_and_a_strict_one_raises_it():
+    model, derived = _Model(), DerivedWeights()
+    copy = model.block.norm.float().clone()
+    weights = {"norm": model.block.norm, "norm f32 copy": copy}
+
+    why = derived.audit("V4.1 mono layer kernel", weights, model.parameters())
+
+    assert "V4.1 mono layer kernel" in why and "norm f32 copy" in why
+    assert derived.audits["V4.1 mono layer kernel"] == why
+    with pytest.raises(MonoUnsupported, match="norm f32 copy"):
+        DerivedWeights(strict=True).audit("path", weights, model.parameters())
+
+
+def test_the_audit_refuses_a_derived_weight_rebuilt_from_a_copy():
+    model, derived = _Model(), DerivedWeights()
+    stale = model.block.w.clone()  # e.g. a cache derived once at load
+    packed = (stale * 2).contiguous()
+    derived.register("from a cache", (stale,), {"p": packed}, print)
+
+    why = derived.audit("path", {"p": packed}, model.parameters())
+
+    assert "from a cache" in why and "stale copy" in why
+
+
+def test_a_refusal_no_pointer_shows_is_recorded():
+    derived = DerivedWeights()
+    derived.refuse("draft", "a cached row")
+    assert derived.audits == {"draft": "draft: a cached row"}
+    with pytest.raises(MonoUnsupported):
+        DerivedWeights(strict=True).refuse("draft", "a cached row")
+
+
+def _updater(model):
+    class _Updater(WeightUpdaterMixin):
+        device = torch.device("cpu")
+        label = "test"
+        rank = 0
+        world_size = 1
+        config = atom_config_double()
+        attn_family = Family.MHA
+
+        def clear_kv_cache(self):
+            pass
+
+    updater = _Updater()
+    updater._init_weight_updater()
+    updater.model = model
+    return updater
+
+
+def test_the_sync_names_the_parameters_as_the_model_does():
+    model = _Model()
+    updater = _updater(_Wrapper(model, DerivedWeights()))
+
+    assert updater._sync_target_model() is model
+    assert "block.w" in updater._get_param_to_module_mapping()
+
+
+def test_the_sync_rebuilds_the_derived_weights_once_it_has_written():
+    model, derived = _Model(), DerivedWeights()
+    packed = _packed(model.block)
+    _register(derived, model.block, packed)
+    wrapper = _Wrapper(model, derived)
+    updater = _updater(wrapper)
+    address = packed.data_ptr()
+
+    updater.update_weights([("block.w", torch.full((4, 8), 5.0))])
+
+    assert wrapper.updates == 1
+    assert packed.data_ptr() == address
+    assert torch.equal(packed, torch.full((8, 4), 10.0))
+
+
+def test_a_model_without_mono_takes_the_sync_unchanged():
+    model = _Model()
+    updater = _updater(model)
+    updater.update_weights([("block.w", torch.zeros(4, 8))])
+    assert torch.equal(model.block.w, torch.zeros(4, 8))
+
+
+@pytest.fixture(scope="module")
+def hi_load():
+    """The hi hook's host modules: against the stand-ins where AITER cannot run."""
+    with atom_without_aiter() as load:
+        yield load
+
+
+def _hi_self(hi_runner, *models):
+    fake = SimpleNamespace(
+        _in_params=ParameterStorage(*models), derived=DerivedWeights(), _weight_sets=[]
+    )
+    fake._register_packed = types.MethodType(hi_runner.HiLayers._register_packed, fake)
+    return fake
+
+
+def test_hi_registers_what_it_packs_and_rebuilds_it_in_place(hi_load):
+    hi_runner = hi_load("atom.models.deepseek_v41.mono.hi_runner")
+    block = nn.Linear(8, 8)
+    fake = _hi_self(hi_runner, block)
+
+    def pack():
+        return {
+            "norm.g": block.bias.detach(),
+            "w.packed": (block.weight.t() * 2).contiguous(),
+        }
+
+    packed = pack()
+    fake._register_packed("hi layer 0", packed, tuple(block.parameters()), pack)
+    (entry,) = fake.derived.entries
+    assert set(entry.dests) == {"w.packed"}  # the in-place one is not a copy
+    address = packed["w.packed"].data_ptr()
+    with torch.no_grad():
+        block.weight.fill_(1.5)
+    assert fake.derived.rebuild().rebuilt == ("hi layer 0",)
+    assert packed["w.packed"].data_ptr() == address
+    assert torch.equal(packed["w.packed"], torch.full((8, 8), 3.0))
+    # the rebuild ran under the install's torch defaults, restored after
+    assert torch.get_default_dtype() == torch.float32
+    # a shared destination is registered once, by its first set
+    fake._register_packed(
+        "hi draft head", {"mk.w": packed["w.packed"]}, (block.weight,), pack
+    )
+    assert len(fake.derived.entries) == 1
+    weights = {f"{n} {k}": t for n, ws in fake._weight_sets for k, t in ws.items()}
+    assert fake.derived.audit("hi", weights, block.parameters()) is None
+
+
+def test_hi_draft_context_reads_the_stages_own_wkv_packs(hi_load):
+    hi_runner = hi_load("atom.models.deepseek_v41.mono.hi_runner")
+    hi_draft = hi_load("atom.models.deepseek_v41.mono.hi_draft")
+    draft = nn.Module()
+    draft.mtp = nn.ModuleList([nn.Module()])
+    draft.mtp[0].main_proj = nn.Linear(4, 4)
+    draft.mtp[0].main_norm = nn.LayerNorm(4)
+    stages = [
+        SimpleNamespace(wqkv_a=nn.Linear(4, 4), kv_norm=nn.LayerNorm(4))
+        for _ in range(3)
+    ]
+    draft.context_layers = stages
+    fake = _hi_self(
+        hi_runner, draft, *(nn.ModuleList([s.wqkv_a, s.kv_norm]) for s in stages)
+    )
+    fake.D = SimpleNamespace(STAGES=3)
+    fake.dr_w = [
+        {"wkv.w": torch.full((16,), s), "wkv.ws": torch.full((2,), s)} for s in range(3)
+    ]
+    for s, packed in enumerate(fake.dr_w):  # the stages' packs: registered first
+        fake.derived.register(f"stage {s}", (stages[s].wqkv_a.weight,), packed, print)
+    fake.cx_w = {
+        "cx_main_proj.w": torch.zeros(8),
+        "cx.main_norm.g": draft.mtp[0].main_norm.weight,
+    }
+    for s in range(3):
+        fake.cx_w[f"cx_wkv{s}.w"] = fake.dr_w[s]["wkv.w"].clone()
+        fake.cx_w[f"cx_wkv{s}.ws"] = fake.dr_w[s]["wkv.ws"].clone()
+    fake._pack_ctx = lambda d: dict(fake.cx_w)
+
+    freed = hi_draft.HiDraft._ctx_reads_stage_wkv(fake, draft)
+
+    assert freed == sum(
+        t.numel() * t.element_size() for ws in fake.dr_w for t in ws.values()
+    )
+    for s in range(3):
+        assert fake.cx_w[f"cx_wkv{s}.w"] is fake.dr_w[s]["wkv.w"]
+    ctx = fake.derived.entries[-1]
+    assert ctx.name == "hi draft ctx" and set(ctx.dests) == {"cx_main_proj.w"}
+
+
+def test_hi_aliases_parameters_only(hi_load):
+    hw = hi_load("atom.models.deepseek_v41.mono.hi_weights")
+    assert "eng.gw" not in hw.PLAIN
+    assert {"comp.norm", "comp.knorm"} <= set(hw.PLAIN)
+    block = nn.Module()
+    block.engram = nn.Module()
+    block.engram.register_buffer("gate_weight", torch.ones(4, 8))
+    block.attn_norm = nn.Module()
+    block.attn_norm.weight = nn.Parameter(torch.ones(8, dtype=BF16), False)
+    packed = {"eng.gw": torch.ones(4, 8), "attn_norm.g": torch.ones(8, dtype=BF16)}
+    assert hw.alias_plain(block, packed) == 1
+    assert packed["attn_norm.g"].data_ptr() == block.attn_norm.weight.data_ptr()
+    assert packed["eng.gw"].data_ptr() != block.engram.gate_weight.data_ptr()
+
+
+def test_hi_compressor_reads_its_norms_in_place(hi_load):
+    base = hi_load("atom.models.deepseek_v41.mono.hi.blocks.base")
+    comp_mod = hi_load("atom.models.deepseek_v41.mono.hi.blocks.gfx950.compressor")
+    program = hi_load("atom.models.deepseek_v41.mono.hi.plan.program")
+    Channel, Fmt = base.Channel, base.Fmt
+    comp = comp_mod.Compressor(
+        "comp", Channel("xab", HIDDEN, Fmt.BF16), 2, Channel("ckvn", KV_DIM, Fmt.BF16), "pos", "rope", "ckv",
+        4096, kv_state="comp.kv_state", score_state="comp.score_state",
+        index_out=Channel("ikey", comp_mod.IHD, Fmt.BF16),
+    )  # fmt: skip
+    layer = {
+        "attn.compressor.wkv.weight": torch.zeros(KV_DIM, HIDDEN, dtype=BF16),
+        "attn.compressor.wgate.weight": torch.zeros(KV_DIM, HIDDEN, dtype=BF16),
+        "attn.compressor.norm.weight": torch.ones(KV_DIM, dtype=BF16),
+        "attn.indexer.wk.weight": torch.arange(comp_mod.IHD * KV_DIM)
+        .view(comp_mod.IHD, KV_DIM)
+        .to(BF16),
+        "attn.indexer.k_norm.weight": torch.ones(comp_mod.IHD, dtype=BF16),
+    }
+    out = comp.pack(layer)
+    assert (
+        out["comp.norm"].data_ptr() == layer["attn.compressor.norm.weight"].data_ptr()
+    )
+    assert (
+        out["comp.knorm"].data_ptr() == layer["attn.indexer.k_norm.weight"].data_ptr()
+    )
+    assert torch.equal(
+        out["comp.aux"], comp_mod.pack_wk(layer["attn.indexer.wk.weight"]).flatten()
+    )
+    pool = comp.stages(program.Scenario(1, 6, 8))[-1]
+    assert {"comp.norm", "comp.aux", "comp.knorm"} <= set(pool.args)
+    # without the index keys: the norm alone, no aux
+    plain = comp_mod.Compressor(
+        "comp", Channel("xab", HIDDEN, Fmt.BF16), 1, Channel("ckvn", KV_DIM, Fmt.BF16), "pos", "rope", "ckv", 4096,
+    )  # fmt: skip
+    pool = plain.stages(program.Scenario(1, 6, 8))[-1]
+    assert "comp.norm" in pool.args and "comp.aux" not in pool.args
+    assert set(plain.pack(layer)) == {"comp.wkv", "comp.norm"}

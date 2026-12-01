@@ -676,3 +676,81 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
     assert [r.getMessage() for r in caplog.records] == [
         "V4.1 mono hi off: refused at install: rank 0: MonoUnsupported: shard"
     ]
+
+
+# ---- rollout weight updates
+
+
+def _v41_atom_config(**overrides):
+    mode = SimpleNamespace(uses_tr_hybrid=lambda: False)
+    fields = {
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": False,
+        "enable_dp_attention": False,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
+        "pipeline_parallel_size": 1,
+        "is_multinode_tp": False,
+        "decode_context_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "enable_tbo": False,
+        "enable_tbo_decode": False,
+        "eplb_enable": False,
+        "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
+        "kv_cache_dtype": "bf16",
+        "index_cache_dtype": "fp8",
+        "speculative_config": SimpleNamespace(
+            method="dspark", num_speculative_tokens=5
+        ),
+        "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "hf_config": SimpleNamespace(
+            sliding_window=128,
+            index_topk=512,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            index_n_heads=32,
+            index_head_dim=128,
+            fp4ptpc=False,
+            compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
+            candidate_source_layer_id=20,
+            engram_layer_ids=[1, 14],
+        ),
+        "max_model_len": 1 << 20,
+        "runner_qualname": "atom.rollout.model_runner_ext.RLHFModelRunner",
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypatch):
+    """V4.1 gfx950 answers the shared "rollout weight updates" refusal with its bind-time audit (``weight_refresh``)
+    and keeps refusing a runner whose sleep would move what mono binds; gfx1250 keeps the shared refusal.
+    """
+    from atom.mono.runtime import deployment
+
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: True)
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    with atom_without_aiter() as load:
+        v41 = load("atom.models.deepseek_v41.mono.config")
+        gfx1250 = load("atom.models.deepseek_v41.mono.gfx1250.config")
+        dims = load("atom.models.deepseek_v41.mono.kernels.dims").Dims
+        # the imports bound their own references to the deployment's function
+        monkeypatch.setattr(
+            load("atom.mono.runtime.deployment"),
+            "_takes_weight_updates",
+            lambda c: True,
+        )
+        monkeypatch.setattr(v41, "_takes_weight_updates", lambda c: True)
+        config = _v41_atom_config(sleep_keeps_memory_resident=True, enforce_eager=False)
+        assert v41.config_refusal(config) is None
+        # a runner whose sleep would move what mono binds keeps mono off
+        assert "sleep_keeps_memory_resident" in v41.config_refusal(_v41_atom_config())
+        # the shared refusal itself stands for a model that does not audit
+        shared = deployment.first_refusal(
+            deployment.common_refusals(config, dims, (4,))
+        )
+        assert shared.startswith("rollout weight updates")
+        assert gfx1250.config_refusal(config, dims).startswith("rollout weight updates")
