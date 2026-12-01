@@ -151,16 +151,31 @@ def test_m4_matches_gemm_path(monkeypatch, combine, inject, norm_fp32):
         else None
     )
     original = streams.clone()
-    assert module._hc_rows_m4_supported(hc, streams, None)
+    calls = []
+    rows_op, combine_op = module.hc_rows, module.hc_combine_norm
+
+    def observed_rows(*args, **kwargs):
+        calls.append("hc_rows")
+        return rows_op(*args, **kwargs)
+
+    def observed_combine(*args, **kwargs):
+        calls.append("hc_combine_norm")
+        return combine_op(*args, **kwargs)
+
+    monkeypatch.setattr(module, "hc_rows", observed_rows)
+    monkeypatch.setattr(module, "hc_combine_norm", observed_combine)
+    assert hc._hc_rows_m4_enabled
     candidate = hc._mix_fused(streams, pending, None)
+    assert calls == ["hc_rows"]
     # FP8 consumers must retain their allocating GEMM/quantization path.
     quant_dtype = torch.float8_e4m3fnuz
-    assert not module._hc_rows_m4_supported(hc, streams, quant_dtype)
     quant_candidate = hc._mix_fused(streams, pending, quant_dtype)
+    assert calls == ["hc_rows", "hc_combine_norm"]
     with monkeypatch.context() as patch:
-        patch.setattr(module, "_hc_rows_m4_supported", lambda *_: False)
+        patch.setattr(hc, "_hc_rows_m4_enabled", False)
         reference = hc._mix_fused(streams, pending, None)
         quant_reference = hc._mix_fused(streams, pending, quant_dtype)
+    assert calls == ["hc_rows", "hc_combine_norm", "hc_combine_norm", "hc_combine_norm"]
     torch.testing.assert_close(candidate[0], reference[0], atol=2e-2, rtol=2e-2)
     _same(candidate[2][0], reference[2][0])
     if inject:

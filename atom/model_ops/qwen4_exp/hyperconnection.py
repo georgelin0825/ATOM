@@ -42,9 +42,8 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
 # combine into the next mix. `mix`/`combine` stay for the MTP drafter, which mixes and
 # combines in two separate calls.
 # General small-row cutoff: each row re-reads the cache-resident weights.
-# The separately gated gfx942 BF16 M4 shape below also uses hc_rows based on
-# operator measurements. Its prior model test regressed TPOT by 0.68%;
-# a same-node main/head batch-4 comparison is still needed.
+# The gfx942 BF16 M4 path also uses hc_rows for eligible Qwen4Exp weights;
+# its static eligibility is resolved after weight loading.
 HC_ROWS_MAX = 2
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
@@ -52,26 +51,6 @@ HC_ROWS_MAX = 2
 HC_QUANT_ROWS_MAX = 1024
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
-
-
-def _hc_rows_m4_supported(layer, x, quant_dtype):
-    """Measured gfx942 BF16 M4 shape; quantized consumers keep the GEMM path."""
-    return (
-        quant_dtype is None
-        and tuple(x.shape) == (4, 10240)
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and layer.hidden_size == 2560
-        and layer.hc_count == 4
-        and layer.fused_rank == 320
-        and layer.fused_w_cat.dtype == torch.bfloat16
-        and layer.fused_w_cat.is_contiguous()
-        and layer.input_mix_weight_up.weight.dtype == torch.bfloat16
-        and layer.input_mix_weight_up.weight.is_contiguous()
-        and layer.hc_norm.weight.dtype in (torch.bfloat16, torch.float32)
-        and layer.hc_norm.weight.is_contiguous()
-        and get_gfx_runtime() == "gfx942"
-    )
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -175,6 +154,17 @@ class Qwen4ExpHyperConnection(nn.Module):
             self.block_inject_weight.weight.data = fused[rank:]
         self.fused_w_cat = fused
         self.fused_rank = rank
+        self._hc_rows_m4_enabled = (
+            self.hidden_size == 2560
+            and self.hc_count == 4
+            and rank == 320
+            and fused.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.is_contiguous()
+            and self.hc_norm.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.hc_norm.weight.is_contiguous()
+            and get_gfx_runtime() == "gfx942"
+        )
 
     def mix_fused(
         self,
@@ -243,8 +233,12 @@ class Qwen4ExpHyperConnection(nn.Module):
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
-        if hyper_input.shape[0] <= HC_ROWS_MAX or _hc_rows_m4_supported(
-            self, hyper_input, quant_dtype
+        if hyper_input.shape[0] <= HC_ROWS_MAX or (
+            self._hc_rows_m4_enabled
+            and quant_dtype is None
+            and hyper_input.shape == (4, 10240)
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
         ):
             h, mixed, raw = hc_rows(
                 hyper_input,
