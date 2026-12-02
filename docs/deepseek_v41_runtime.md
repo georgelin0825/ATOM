@@ -15,8 +15,11 @@ through end-to-end `lm_eval` evaluation.
 - `model_ops/attentions/deepseek_v41/` owns metadata, addresses, PAGE/STATE views
   and checkpoint copies. Geometry is declared separately in
   `pool_layout/v41_pool_geometry.py` without model or scheduler imports.
-- `model_loader/deepseek_v41.py` owns native checkpoint loading and mapped-table
-  lifetime. Native post-load processing runs exactly once, preserving W4A8/QAT.
+- `model_loader/deepseek_v41.py` checks the checkpoint against the config's
+  schema at launch and opens the Engram tables from its files for the host
+  gather. The weights, the Engram tables among them, load through
+  `model_loader/loader.py` as every model's do; native post-load processing
+  runs exactly once, preserving W4A8/QAT.
 - `model_ops/engram/` prepares Engram rows after final GPU token IDs and restored
   state are available. There is no separate committed history map. Its host half
   (`mapping`, `tables`, `host`) imports without Triton; `device/` does not.

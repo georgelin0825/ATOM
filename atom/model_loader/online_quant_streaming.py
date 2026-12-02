@@ -15,6 +15,7 @@ import torch
 import torch.utils._python_dispatch
 from torch import nn
 
+from atom.model_loader.weight_utils import zeroed_like
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -46,6 +47,64 @@ class _CopyCounter(torch.utils._python_dispatch.TorchDispatchMode):
         return func(*args, **kwargs)
 
 
+def streams_online_quant(module: nn.Module) -> bool:
+    """Whether ``module`` is still to be quantized as its weights arrive (set
+    when it is built, cleared once it is quantized): a load swaps its
+    Parameters' data."""
+    return getattr(module, "_stream_online_quant", False)
+
+
+def combines_weights_at_load(model: nn.Module) -> bool:
+    """Whether a module of ``model`` makes its weights from other modules'
+    while they load (`get_streaming_deferred_modules`)."""
+    return any(hasattr(m, "get_streaming_deferred_modules") for m in model.modules())
+
+
+def release_storage(param: nn.Parameter) -> None:
+    """Free a stale Parameter's memory; the object stays for whoever holds it."""
+    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+
+
+def _own_params(module: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    return [(k, p) for k, p in module.named_parameters(recurse=False) if p is not None]
+
+
+# What `OnlineQuantStreamer` keeps on each module it manages while one load
+# runs, and how each starts: (the module, its name, host staging) -> value.
+_LOAD_STATE = {
+    # Coverage comes from copy counts or explicit MoE regions.
+    "_stream_loaded_numel": lambda m, name, host: 0,
+    # Protects storage materialization and coverage accounting.
+    "_stream_lock": lambda m, name, host: threading.Lock(),
+    "_stream_claimed": lambda m, name, host: False,
+    "_stream_on_host": lambda m, name, host: host,
+    # Used only when loader calls must be replayed from meta.
+    "_stream_buffer_list": lambda m, name, host: [],
+    # Published after materialization under `_stream_lock`.
+    "_stream_materialized_param_ids": lambda m, name, host: set(),
+    # Names of source parameters released by `_finalize`.
+    "_stream_param_names": lambda m, name, host: [
+        (f"{name}.{k}" if name else k, k) for k, _ in _own_params(m)
+    ],
+    # Per-parameter `(expert, shard)` coverage from ExpertStagingPool.
+    "_stream_moe_arrivals": lambda m, name, host: {},
+    # Mixed semantic and generic accounting cannot trigger early.
+    "_stream_moe_declined_param_ids": lambda m, name, host: set(),
+    "_stream_tracking_invalid": lambda m, name, host: False,
+    "_stream_expected_numel": lambda m, name, host: sum(
+        p.numel() for _, p in _own_params(m)
+    ),
+}
+
+
+def drop_load_state(model: nn.Module) -> None:
+    """Remove what a load's streamer kept on ``model``'s modules
+    (`_LOAD_STATE`), for a model that is to be exported once loaded."""
+    for module in model.modules():
+        for name in _LOAD_STATE:
+            vars(module).pop(name, None)
+
+
 class OnlineQuantStreamer:
     """Per-load state for streaming online quantization."""
 
@@ -57,7 +116,7 @@ class OnlineQuantStreamer:
         candidates = [
             (mod_name, m)
             for mod_name, m in model.named_modules()
-            if getattr(m, "_stream_online_quant", False)
+            if streams_online_quant(m)
         ]
         if not candidates:
             return None
@@ -93,33 +152,10 @@ class OnlineQuantStreamer:
         self._worker_stream = threading.local()
 
         for mod_name, m in candidates:
-            # Coverage comes from copy counts or explicit MoE regions.
-            m._stream_loaded_numel = 0
-            # Protects storage materialization and coverage accounting.
-            m._stream_lock = threading.Lock()
-            m._stream_claimed = False
-            m._stream_on_host = self._host_staging
-            # Used only when loader calls must be replayed from meta.
-            m._stream_buffer_list = []
-            # Published after materialization under `_stream_lock`.
-            m._stream_materialized_param_ids = set()
-            # Names of source parameters released by `_finalize`.
-            m._stream_param_names = [
-                (f"{mod_name}.{p_name}" if mod_name else p_name, p_name)
-                for p_name, p in m.named_parameters(recurse=False)
-                if p is not None
-            ]
-            # Per-parameter `(expert, shard)` coverage from ExpertStagingPool.
-            m._stream_moe_arrivals = {}
-            # Mixed semantic and generic accounting cannot trigger early.
-            m._stream_moe_declined_param_ids = set()
-            m._stream_tracking_invalid = False
-            m._stream_expected_numel = sum(
-                p.numel() for _, p in m.named_parameters(recurse=False) if p is not None
-            )
-            for _, p in m.named_parameters(recurse=False):
-                if p is not None:
-                    self.param_to_module[id(p)] = m
+            for attr, start in _LOAD_STATE.items():
+                setattr(m, attr, start(m, mod_name, self._host_staging))
+            for _, p in _own_params(m):
+                self.param_to_module[id(p)] = m
 
     # ── loading-loop wiring ───────────────────────────────────────────────
 
@@ -369,9 +405,7 @@ class OnlineQuantStreamer:
     @classmethod
     def _materialize_meta_to_host_or_device(cls, param: nn.Parameter, device) -> None:
         """Materialize zeroed storage, including unwritten padding bytes."""
-        buf = torch.empty(tuple(param.shape), dtype=param.dtype, device=device)
-        buf.view(torch.uint8).zero_()
-        cls._swap_storage(param, buf)
+        cls._swap_storage(param, zeroed_like(param, device))
 
     def _ensure_storage_or_defer(self, module: nn.Module, param: nn.Parameter) -> bool:
         """Materialize host storage or defer the loader call for replay.
@@ -435,7 +469,7 @@ class OnlineQuantStreamer:
         for full_name, p_name in module._stream_param_names:
             stale = params_dict.get(full_name)
             if stale is not None and stale is not getattr(module, p_name, None):
-                stale.data = torch.empty(0, dtype=stale.dtype, device=stale.device)
+                release_storage(stale)
 
     def _submit_finalize(self, module: nn.Module) -> None:
         """Hand a completed module to the tail workers and return immediately."""

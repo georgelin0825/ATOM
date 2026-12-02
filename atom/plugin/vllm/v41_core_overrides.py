@@ -139,6 +139,10 @@ def _publish_v41_metadata(prepare):
 class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
     """V2's publication boundary and capture-owned scratch cache."""
 
+    # Built in the wrapper's constructor, before vLLM loads the weights: the
+    # wrapper's `load_weights` binds the Engram tables.
+    binds_engram_at_build = False
+
     def prepare_model_inputs(self, input_ids, metadata):
         cache = metadata.cache
         if not hasattr(cache, "_vllm_h2d_owner"):

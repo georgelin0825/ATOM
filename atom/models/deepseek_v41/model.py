@@ -19,7 +19,7 @@ from atom.model_ops.deepseek_v41.mhc_pre_delayed import (
 )
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.embed_head import VocabParallelEmbedding
-from atom.model_ops.engram.device.layer import EngramOp
+from atom.model_ops.engram.device.layer import EngramEmbed, EngramOp
 from atom.model_ops.engram.device.staging import EngramStagedRows
 from atom.model_ops.indexer.layout import NATURAL
 from atom.model_ops.layernorm import RMSNorm
@@ -111,6 +111,7 @@ class Block(nn.Module):
                 config.rms_norm_eps,
                 quant_config=converted_linear_config(config),
             )
+            self.engram.embed = EngramEmbed(config, spec.layer_id)
 
     def process_weights_after_loading(self):
         for sublayer in ("attn", "ffn"):
@@ -232,16 +233,12 @@ class DeepseekV41ForCausalLM(nn.Module):
 
     # Disk-name -> param-name rules for `atom.model_loader.loader.load_model`.
     # V4's two tables carry over as they are; V4.1 needs one rename V4's
-    # substring dict cannot express safely, and one tensor class that is not a
-    # parameter at all:
-    # - `.gate.bias` must be suffix-anchored. V4.1 ships a second routing bias
-    #   `.gate.bias_vl` for image sentinel tokens, and a substring rule renames
-    #   it to a parameter that does not exist.
-    # - Engram embedding tables are host-owned mmap resources loaded by
-    #   `model_loader.deepseek_v41.engram_tables`; mapping them to None drops
-    #   them here instead of reporting them as unroutable.
+    # substring dict cannot express safely: `.gate.bias` must be
+    # suffix-anchored. V4.1 ships a second routing bias `.gate.bias_vl` for
+    # image sentinel tokens, and a substring rule renames it to a parameter
+    # that does not exist. (The Engram tables load like any tensor, into
+    # `EngramEmbed`'s row loader.)
     weights_mapper = WeightsMapper(
-        orig_to_new_substr={".engram.embed.": None},
         orig_to_new_suffix={".gate.bias": ".gate.e_score_correction_bias"},
     )
     weights_mapping: ClassVar[dict[str, str]] = {".scale": ".weight_scale_inv"}

@@ -13,7 +13,8 @@ ATOM owns the weights, the block math and the KV.
 
 The draft is a separate enablement from the target: its own config (ATOM's
 draft parse, ``model_type=deepseek_v41_dspark``), its own loader pass
-(``spec_decode=True``: ``mtp.*`` only), and its own forward context built from
+(``spec_decode=True``: ``mtp.*``, and the embedding table for the noise
+token's row), and its own forward context built from
 the draft runner's current ``ForwardBatch`` and pool.
 
 V4 (not V4.1) DSpark is not a plugin path: this wrapper refuses it.
@@ -272,7 +273,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     # -- weights ---------------------------------------------------------
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        """ATOM's native drafter load: the target checkpoint, ``mtp.*`` only
+        """ATOM's native drafter load: the target checkpoint's ``mtp.*`` and
+        the noise token's row of its embedding table
         (``remap_mtp_weight_name``), the draft's own mapper and quant rules.
         SGLang's iterator is not read."""
         del weights
@@ -430,9 +432,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=normed)
 
     def prepare_v41_draft_graph(self) -> None:
-        """Build the block's lazy caches -- the stages' layer ids and the
-        noise row (a TP all-reduce of the shared embedding) -- before any
-        draft graph capture, so neither is first built under a capture.
+        """Build what the block makes on first use -- the stages' layer ids,
+        and where it reads the shared embedding's rows (`_bind_embedding`) --
+        before any draft graph capture, so neither is first made under one
+        (the noise row is a weight the draft loaded).
         SGLang attaches the target's embed and head (`attach_shared_modules`)
         before it sets any graph state up."""
         embed = self.model.embed

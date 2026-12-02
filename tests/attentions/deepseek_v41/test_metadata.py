@@ -136,6 +136,7 @@ def test_engram_rows_are_staged_for_the_width_not_for_the_tokens(engram):
     )
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device = geo, "cpu"
+    builder.dummy_weights = False
     builder.config = SimpleNamespace(
         engram_layer_ids=(0,),
         engram_max_ngram_size=3,

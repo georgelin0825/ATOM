@@ -235,9 +235,7 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
     # Weights arrive through the shared loader, the way V4's do, so the
     # renames, the packed projections and the expert mapping are declared once
     # as tables on `DeepseekV41ForCausalLM` and inherited here rather than
-    # restated per model. Engram's mmap tables still come from
-    # `model_loader.deepseek_v41.engram_tables`, which the Engram runtime
-    # imports directly and does not route through here.
+    # restated per model.
     #
     # With decoder SWA bounded replay (on by default) the forward is two
     # compiled graphs, the encoder and the decoder layers between its KV

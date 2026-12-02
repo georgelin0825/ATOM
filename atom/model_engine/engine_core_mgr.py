@@ -64,11 +64,12 @@ from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
+    WEIGHTS_STOPPED_CMD,
     completes_weight_sync,
     kv_change,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -91,11 +92,11 @@ _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
 
 def _pp_head_first(cmd: str, args: dict) -> bool:
     """Whether the PP head empties its pipeline before *cmd*: a weight update,
-    whose sync fences the later stages, a change to the KV pool, or a pause,
-    which holds them."""
+    whose sync fences the later stages, a change to the KV pool, or a pause or
+    a stop of the weights, which hold them."""
     return (
         cmd in WEIGHT_UPDATE_UTILITY_CMDS
-        or cmd == PAUSE_GENERATION_CMD
+        or cmd in (PAUSE_GENERATION_CMD, WEIGHTS_STOPPED_CMD)
         or kv_change(cmd, args) is not None
     )
 
@@ -987,7 +988,9 @@ class CoreManager:
                         # is ever built for them. An online client is still
                         # holding a callback and would wait forever, so the
                         # terminal output it is owed has to be raised here.
-                        # Anything already delivered through STREAM has had its
+                        # A request the server ended itself (`server_abort`)
+                        # may have streamed, and gets its terminal output here
+                        # too. Anything else delivered through STREAM has had its
                         # callback popped by then (STREAM is enqueued ahead of
                         # the finished-seq list and this socket is FIFO), so a
                         # normal completion finds nothing to do below.
@@ -1861,11 +1864,12 @@ class CoreManager:
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
 
     def _deliver_terminal_output(self, seq) -> bool:
-        """Give an online client the terminal output for a seq that never streamed.
+        """Give an online client the terminal output no STREAM chunk carried.
 
         A sequence the scheduler rejected before it ran produced no tokens and
-        no STREAM chunk, so nothing has answered the client yet. Synthesises the
-        finished `RequestOutput` the normal path would have built in
+        no STREAM chunk, so nothing has answered the client yet; one the server
+        ended itself (`server_abort`) may have streamed, and ends here too.
+        Synthesises the finished `RequestOutput` the normal path would have built in
         `postprocess`, carrying `leave_reason` as the finish reason so the
         response says why it ended rather than closing empty.
 
@@ -1897,9 +1901,10 @@ class CoreManager:
                 exc_info=True,
             )
             return False
-        logger.info(
-            "%s: seq %s returned without running: %s", self.label, seq.id, reason
-        )
+        if server_abort(reason) is None:  # those are counted once, at the stop
+            logger.info(
+                "%s: seq %s returned without running: %s", self.label, seq.id, reason
+            )
         return True
 
     # Two releases. `_release_load` undoes a seq's per-rank charge only;

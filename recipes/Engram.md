@@ -22,9 +22,11 @@ HBM sharding remains a later performance comparison, not a capacity prohibition.
 
 Each Engram layer owns `embed.weight`, `embed.scale`, `wkv.weight`, `wkv.scale`,
 `k_weight` and `q_weight`. These tensors may reside in different safetensors
-shards. The native V4.1 loader accounts for all six and prevents generic GPU
-parameter loading from copying the tables. Keep the `CheckpointReader` alive
-while consuming its mmap-backed tables.
+shards. The native V4.1 loader accounts for all six. The two table tensors
+(`embed.weight`, `embed.scale`) come through the model's load like the others
+but stay mapped where the checkpoint's files have them (`EngramEmbed`, whose
+parameters are marked `stays_mapped`), so nothing copies a table to a GPU. The
+mappings outlive the `CheckpointReader` that checks the checkpoint.
 
 The upstream projection/attachment factory is retained as a dependency; it is
 not the V4.1 model entry point. What the integration has to preserve, and does:

@@ -377,7 +377,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(mr, "mono_decode_installers", {})
     monkeypatch.setattr(mr.PPAuxRelay, "build", lambda *a: None)
-    monkeypatch.setattr(mr, "initialize_eplb_runtime", lambda _: None)
+    monkeypatch.setattr(mr, "initialize_eplb_runtime", lambda *_: None)
     monkeypatch.setattr(sp_mega_moe, "initialize_sp_mega_moe", lambda *a: None)
     monkeypatch.setattr(debug_helper, "install_block_forward_hooks", lambda _: 0)
     monkeypatch.setattr(debug_helper, "maybe_dump_weights_and_exit", lambda _: None)

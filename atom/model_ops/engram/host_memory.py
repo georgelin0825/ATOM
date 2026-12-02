@@ -6,7 +6,9 @@ table's values and, when quantized, its block scales) and returns them as
 page-locked tensors -- copied into `hipHostMalloc` memory of exactly their
 size. Whole tables every DP-attention rank of the node holds are copied once
 into memory those ranks share (`_shared_copy`), page-locked in one call
-(`_PageRuns`).
+(`_PageRuns`). `share_rows` holds rows for other processes instead (a weight
+cache daemon's rank), which map them (`map_rows`) and page-lock their own
+mapping (`lock_rows`).
 
 A kernel reads a shard from one device address (`shard_device_address`), so
 a shard is always one allocation or one registration: HIP maps each
@@ -37,9 +39,11 @@ import ctypes
 import dataclasses
 import errno
 import functools
+import itertools
 import logging
 import mmap
 import os
+import pickle
 import resource
 import sys
 import threading
@@ -726,14 +730,38 @@ def _copy(allocator, sources, leases):
             lease = _Lease(ptr, nbytes, allocator.free)
             leases.append(lease)
             dst = _owning_bytes(lease, 0, nbytes)
-            drop = _source_dropper(src)
-            try:
-                _copy_into(dst, _as_bytes(src), pool, drop)
-            finally:
-                if drop is not None:
-                    drop.close()
+            _copy_dropping(dst, src, pool)
             out.append(dst.view(src.dtype).view(src.shape))
         return tuple(out)
+    finally:
+        if pool is not None:
+            pool.shutdown()
+
+
+def _copy_dropping(dst: torch.Tensor, src: torch.Tensor, pool) -> None:
+    """`src`'s bytes over `dst`, a file-mapped source dropped as it is copied
+    (`_source_dropper`)."""
+    drop = _source_dropper(src)
+    try:
+        _copy_into(dst, _as_bytes(src), pool, drop)
+    finally:
+        if drop is not None:
+            drop.close()
+
+
+def copy_rows(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """`src` written over `dst` (rows of the same dtype and shape) where it
+    is, on the copy threads: another checkpoint's rows into held memory. The
+    caller makes sure no kernel reads `dst` meanwhile."""
+    if (dst.dtype, dst.shape) != (src.dtype, src.shape):
+        raise ValueError(
+            f"engram rows {src.dtype} {tuple(src.shape)} do not fit the held "
+            f"{dst.dtype} {tuple(dst.shape)}"
+        )
+    threads = copy_threads(dst.numel() * dst.element_size())
+    pool = ThreadPoolExecutor(threads) if threads > 1 else None
+    try:
+        _copy_dropping(_as_bytes(dst), src, pool)
     finally:
         if pool is not None:
             pool.shutdown()
@@ -930,6 +958,16 @@ def _one_domain_a_node(domains: list) -> None:
         )
 
 
+def _page_layout(sources) -> tuple[list[int], int]:
+    """Each source's offset, at a page boundary, in one layout of them all,
+    and the layout's size."""
+    offsets, total = [], 0
+    for src in sources:
+        offsets.append(total)
+        total += max(-(-src.numel() * src.element_size() // _PAGE), 1) * _PAGE
+    return offsets, total
+
+
 def _shared_copy(share: NodeShare, sources):
     """`sources` copied once a node (a `_proc_domain`'s ranks of `share`),
     each at a page boundary of one layout cut into a segment a rank of the
@@ -941,10 +979,7 @@ def _shared_copy(share: NodeShare, sources):
     (`SharedTablesError`): each local step votes at the next agreement
     (`_attempt`), and what this rank holds is released on any way out until
     a lease owns it."""
-    offsets, total = [], 0
-    for src in sources:
-        offsets.append(total)
-        total += max(-(-src.numel() * src.element_size() // _PAGE), 1) * _PAGE
+    offsets, total = _page_layout(sources)
     # one copy a node: its ranks of `share` (a DP group may span nodes), which
     # open each other's descriptors through /proc
     domains = share.all_gather(_proc_domain())
@@ -1113,3 +1148,269 @@ def _warn_unlocked(err: int, nbytes: int) -> None:
 
 # Set once a refused `mlock` has been logged (`_fault_and_lock`).
 _UNLOCKED_WARNED: list = []
+
+
+# ---- Rows one process holds for others ------------------------------------
+# A process that loads rows it does not serve (a weight cache daemon's rank)
+# takes them in memfd segments (`share_rows`); a server maps those
+# (`map_rows`) and page-locks its mapping for its own GPU (`lock_rows`): the
+# same pages, no copy. The owner may write the rows in place or exit; a
+# mapping lives on. A mapping has to be writable to be page-locked, so
+# nothing keeps a server from writing shared rows.
+
+
+@dataclasses.dataclass(frozen=True)
+class RowsHandle:
+    """Shared rows (`share_rows`) as another process of the owner's
+    `_proc_domain` opens them (`map_rows`): each segment's `(pid, fd)`, and
+    the segments' cut points."""
+
+    domain: tuple
+    owners: tuple
+    bounds: tuple
+
+
+@dataclasses.dataclass
+class _SharedRows:
+    """Shared rows mapped in this process at `[base, end)`, with the run that
+    page-locks them once `lock_rows` took one. `left`: this process reads
+    them no more (`leave_rows`), whatever still refers to the mapping."""
+
+    base: int
+    end: int
+    handle: RowsHandle
+    rt: object = None
+    run: _Run | None = None
+    left: bool = False
+
+
+# This process's mappings of shared rows, its own and others', by address.
+_SHARED: dict[int, _SharedRows] = {}
+_SHARED_LOCK = threading.Lock()
+
+
+def _shared_at(addr: int) -> _SharedRows | None:
+    with _SHARED_LOCK:
+        return next((r for r in _SHARED.values() if r.base <= addr < r.end), None)
+
+
+def _unshare_rows(stitched: _StitchedMapping, fds, ptr: int) -> None:
+    """A mapping of shared rows released: its run, if it took one, as
+    `_unshare` does; then the owner's descriptors."""
+    with _SHARED_LOCK:
+        rows = _SHARED.pop(ptr, None)
+    if rows is not None and rows.run is not None:
+        _unshare(rows.rt, rows.run, stitched, ptr)
+    else:
+        stitched.close()
+    for fd in fds:
+        os.close(fd)
+
+
+def _fill_shared(sources, offsets, base: int, bounds, drops) -> None:
+    """`sources` (laid out at `offsets` from `base`) copied in, a thread a
+    segment: threads filling one memfd fault its pages in against each
+    other."""
+
+    def segment(r: int) -> None:
+        lo, hi = bounds[r], bounds[r + 1]
+        for src, off, drop in zip(sources, offsets, drops, strict=True):
+            a = max(off, lo)
+            b = min(off + src.numel() * src.element_size(), hi)
+            if a >= b:
+                continue
+            s = _as_bytes(src).data_ptr() + a - off
+            for o, n in _chunks(s, b - a, _CHUNK_BYTES):
+                ctypes.memmove(base + a + o, s + o, n)
+                if drop is not None:
+                    drop(a - off + o, n)
+
+    with ThreadPoolExecutor(len(bounds) - 1) as pool:
+        for done in [pool.submit(segment, r) for r in range(len(bounds) - 1)]:
+            done.result()
+
+
+def share_rows(
+    sources: list[torch.Tensor], once: str | None = None
+) -> tuple[torch.Tensor, ...] | None:
+    """`sources` (contiguous row ranges) copied into memory other processes
+    can map (`shared_rows`, `map_rows`), as tensors of the same dtype and
+    shape owning it; all in one layout, so one registration reaches them all
+    (`lock_rows`). Not page-locked here. None, holding nothing, on any
+    failure.
+
+    `once`: a path naming these rows to the processes that load the same ones
+    (a weight cache daemon's ranks under DP attention): the first to ask
+    holds them, the others get its, mapped."""
+    domain = _proc_domain()
+    if domain is None:
+        return None
+    if once is None:
+        return _share_rows(sources, domain)
+    try:
+        os.close(os.open(once + ".owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return _peer_rows(sources, once)
+    rows = None
+    try:
+        rows = _share_rows(sources, domain)
+    finally:
+        # Said whatever happened, so no peer waits for rows that do not come.
+        with open(once + ".tmp", "wb") as f:  # None: the peers hold none either
+            pickle.dump(None if rows is None else shared_rows(rows[0])[0], f)
+        os.replace(once + ".tmp", once)
+    return rows
+
+
+# How long a rank waits for the peer that copies the rows they share.
+_PEER_WAIT_S = 1800.0
+
+
+def _peer_rows(sources, once: str):
+    """The rows a peer holds under `once` (`share_rows`), as tensors like
+    `sources` over this process's mapping of them; None if it holds none."""
+    deadline = time.monotonic() + _PEER_WAIT_S
+    while not os.path.exists(once):  # the peer is still filling them
+        if time.monotonic() > deadline:
+            logger.warning("engram: no peer holds %s after %.0f s", once, _PEER_WAIT_S)
+            return None
+        time.sleep(0.2)
+    with open(once, "rb") as f:
+        handle = pickle.load(f)
+    data = None if handle is None else map_rows(handle)
+    if data is None:
+        return None
+    offsets, _ = _page_layout(sources)
+    return tuple(
+        data[off : off + src.numel() * src.element_size()]
+        .view(src.dtype)
+        .view(src.shape)
+        for src, off in zip(sources, offsets, strict=True)
+    )
+
+
+def _share_rows(sources, domain):
+    start = time.monotonic()
+    offsets, total = _page_layout(sources)
+    bounds = _segment_bounds(total, copy_threads(total))
+    fds, stitched = [], None
+    try:
+        for lo, hi in itertools.pairwise(bounds):
+            fd = -1 if hi == lo else _segment_memfd(hi - lo)
+            if fd is None:
+                return None
+            fds.append(fd)
+        owners = tuple((os.getpid(), fd) for fd in fds)
+        stitched = _attempt("mapping shared rows", lambda: _stitch(owners, bounds))
+        if stitched is None:
+            return None
+        drops = [_source_dropper(src) for src in sources]
+        try:
+            filled = _attempt(
+                "filling shared rows",
+                lambda: _fill_shared(sources, offsets, stitched.base, bounds, drops)
+                or True,
+            )
+        finally:
+            for drop in drops:
+                if drop is not None:
+                    drop.close()
+        if not filled:
+            return None
+        base = stitched.base
+        held = [fd for fd in fds if fd >= 0]
+        lease = _Lease(base, total, functools.partial(_unshare_rows, stitched, held))
+        fds, stitched = [], None  # the lease owns them
+    finally:
+        if stitched is not None:
+            stitched.close()
+        for fd in fds:
+            if fd >= 0:
+                os.close(fd)
+    handle = RowsHandle(domain, owners, tuple(bounds))
+    with _SHARED_LOCK:
+        _SHARED[base] = _SharedRows(base, base + total, handle)
+    logger.info(
+        "engram: %.2f GiB of rows held for other processes, filled in %.1f s",
+        total / 2**30,
+        time.monotonic() - start,
+    )
+    return tuple(
+        _owning_bytes(lease, off, src.numel() * src.element_size())
+        .view(src.dtype)
+        .view(src.shape)
+        for src, off in zip(sources, offsets, strict=True)
+    )
+
+
+def shared_rows(t: torch.Tensor) -> tuple[RowsHandle, int] | None:
+    """The handle of the shared rows `t` lies in, and `t`'s byte offset in
+    them; None: `t` is not in shared rows."""
+    rows = _shared_at(t.data_ptr())
+    return None if rows is None else (rows.handle, t.data_ptr() - rows.base)
+
+
+def rows_mapped(handle: RowsHandle) -> bool:
+    """Whether this process reads `handle`'s shared rows: it has them mapped
+    and has not left them (`leave_rows`)."""
+    with _SHARED_LOCK:
+        return any(r.handle == handle and not r.left for r in _SHARED.values())
+
+
+def leave_rows(t: torch.Tensor) -> None:
+    """This process reads the shared rows `t` lies in no more (it takes them
+    from elsewhere): said here, since a mapping may outlive its last reader."""
+    rows = _shared_at(t.data_ptr())
+    if rows is not None:
+        rows.left = True
+
+
+def map_rows(handle: RowsHandle) -> torch.Tensor | None:
+    """Another process's shared rows mapped here, all of them, as bytes owning
+    the mapping; None where they cannot be opened (another `_proc_domain`, an
+    owner that is gone)."""
+    if handle.domain != _proc_domain():
+        return None
+    stitched = _attempt(
+        "mapping shared rows",
+        lambda: _stitch(list(handle.owners), list(handle.bounds)),
+    )
+    if stitched is None:
+        return None
+    base, total = stitched.base, handle.bounds[-1]
+    lease = _Lease(base, total, functools.partial(_unshare_rows, stitched, ()))
+    with _SHARED_LOCK:
+        _SHARED[base] = _SharedRows(base, base + total, handle)
+    return _owning_bytes(lease, 0, total)
+
+
+def lock_rows(t: torch.Tensor) -> bool:
+    """Page-lock the shared rows `t` lies in for this process's GPU, all of
+    them in one registration (one device range, `shard_device_address`),
+    once. False where `t` is not in shared rows or the lock is refused."""
+    rows = _shared_at(t.data_ptr())
+    if rows is None:
+        return False
+    with _SHARED_LOCK:
+        if rows.run is None:
+            rows.rt = _attempt("loading the CUDA runtime", torch.cuda.cudart)
+            if rows.rt is not None:
+                rows.run = _attempt(
+                    "page-locking shared rows",
+                    lambda: _PAGE_RUNS.acquire(rows.rt, rows.base, rows.end),
+                )
+        return rows.run is not None
+
+
+def unlock_rows(t: torch.Tensor) -> None:
+    """Undo `lock_rows` for the shared rows `t` lies in, once what was
+    launched on them has run: they stay mapped, for a reader on the host."""
+    rows = _shared_at(t.data_ptr())
+    if rows is None or _capturing():  # a graph being captured may hold them
+        return
+    with _SHARED_LOCK:
+        run, rows.run = rows.run, None
+    if run is not None:
+        if torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+        _PAGE_RUNS.release(rows.rt, run)

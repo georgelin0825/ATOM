@@ -62,6 +62,7 @@ def test_runtime_setting_reaches_draft_constructor(monkeypatch, dtype):
 
     args = SimpleNamespace(
         num_nextn_predict_layers=1,
+        hidden_size=8,  # the noise row's width
         dspark_block_size=5,
         sliding_window=128,
         vocab_size=128,
@@ -198,6 +199,8 @@ def test_stages_share_one_source_build_per_draft_round(
     draft = dspark.DeepseekV41DSpark.__new__(dspark.DeepseekV41DSpark)
     nn.Module.__init__(draft)
     draft.embed = nn.Embedding(8, 32, device="cuda", dtype=torch.bfloat16)
+    # As its load leaves it: the noise token's row of the table.
+    draft.noise_row = nn.Parameter(draft.embed.weight[0].detach().clone(), False)
     draft.head = nn.Identity()
     draft.block_size, draft.window_size = 5, 128
     draft.draft_kv_dtype = "fp8" if dtype == "fp8" else "auto"

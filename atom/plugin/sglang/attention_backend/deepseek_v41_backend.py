@@ -78,8 +78,9 @@ class ATOMDeepseekV41BackendForSgl(AttentionBackend):
         builder = bridge.check_deepseek_v41_graph_capacity(max_bs, max_num_tokens)
         if self.role == "draft":
             kind = "draft"
-            # The draft's lazy caches (the stages' layer ids, the noise row),
-            # built here rather than by the first warmup.
+            # What the draft makes on first use (the stages' layer ids, where
+            # it reads the shared embedding), made here rather than by the
+            # first warmup.
             self.model_runner.model.prepare_v41_draft_graph()
         elif builder.geometry.speculative_tokens:
             kind = "verify"

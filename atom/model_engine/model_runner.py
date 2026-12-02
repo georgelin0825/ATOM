@@ -106,9 +106,13 @@ from atom.model_engine.token_logprobs import (
     unpack_token_logprobs,
 )
 from atom.model_loader.weight_cache.client import (
+    daemon_experts,
     daemon_load_extra,
     load_drafter_from_cache,
     load_from_cache,
+)
+from atom.model_loader.weight_cache.client import (
+    other_weights_refusal as held_weights_refusal,
 )
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
@@ -126,6 +130,8 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
+    reset_eplb_placement,
+    restore_eplb_placement,
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
@@ -141,6 +147,8 @@ from atom.model_ops.verify_head import (
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
+from atom.mono.runtime.route import serves as mono_serves
+from atom.mono.runtime.route import wrapped as mono_wrapped
 from atom.mono.runtime.step_override import StepOverrideModel
 from atom.sampling_params import RequiredChannel
 from atom.spec_decode.drafter import Drafter
@@ -1082,6 +1090,9 @@ class ModelRunner:
                 "Add it to the set or sequences will not be assigned slots "
                 "(silent corruption)."
             )
+        # Before anything wraps the model: a daemon knows the expert modules
+        # by their place in the model it loaded.
+        held_experts = daemon_experts(self.model)
         if config.enable_tbo:
             dp_gather_scatter = (
                 config.enable_dp_attention and not config.enable_expert_parallel
@@ -1101,12 +1112,16 @@ class ModelRunner:
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
+            plain = self.model
             self.model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+            if self.model is not plain:
+                # Installed: its kernels may read copies of the weights.
+                mono_wrapped(self.model)
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -1123,7 +1138,7 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
-        initialize_eplb_runtime(self)
+        initialize_eplb_runtime(self, held_experts)
         self._maybe_warmup()
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
@@ -3664,6 +3679,35 @@ class ModelRunner:
 
     def release_constraints(self, request_ids):
         release_token_constraints(self, request_ids)
+
+    def await_forwards(self) -> None:
+        """Return once everything this rank sent to its device has run: a
+        weight cache daemon's `stop` waits for it."""
+        torch.cuda.synchronize(self.device)
+
+    def other_weights_refusal(self) -> str | None:
+        """Why this rank could not go on once the weights it maps hold other
+        values (None: it could), the same on every rank of the launch: mono
+        kernels may keep copies of them (`mono_serves`), and what its load
+        took from elsewhere than the daemon stays as it is."""
+        if mono_serves():
+            return (
+                "mono kernels may keep copies of the weights (ATOM_MONO_ENABLE=0 "
+                "serves without them)"
+            )
+        return held_weights_refusal()
+
+    def weights_changed(self) -> None:
+        """A weight cache daemon wrote other values into the weights, the
+        experts where a load leaves them: EPLB, if on, starts again from that
+        placement (collective on the EP group)."""
+        reset_eplb_placement()
+
+    def undo_weight_changes(self) -> list[str]:
+        """A weight cache daemon's `restore`: undo what this rank's components
+        did to the weights since their load (collective on the EP group).
+        Returns what was undone."""
+        return restore_eplb_placement()
 
     def prepare_structured_output(
         self,

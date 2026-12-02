@@ -9,17 +9,26 @@ The host builds one only after it has registered that shard, which is why
 nothing here re-decides whether UVA is on.
 """
 
-from contextlib import ExitStack
+import logging
 from dataclasses import dataclass
 
 import numpy as np
 import torch
+from transformers import AutoTokenizer
 
+from atom.model_loader.deepseek_v41 import check_checkpoint, file_tables
 from atom.model_ops.engram.device.hashing import EngramHashTables, engram_row_indices
 from atom.model_ops.engram.device.staging import EngramStaging
 from atom.model_ops.engram.device.uva import UvaGather
 from atom.model_ops.engram.host import EngramHost, EngramPrefetcher, EngramRequest
+from atom.model_ops.engram.mapping import (
+    CompressedTokenizer,
+    EngramConfig,
+    NgramHashMapping,
+)
 from atom.utils import CpuGpuBuffer, envs
+
+logger = logging.getLogger(__name__)
 
 
 class EngramUva:
@@ -167,23 +176,26 @@ class EngramInputPreparer:
     state, and generic STATE checkpoints carry it across migration and reuse.
     """
 
-    def __init__(self, mapping, host, resources=None):
-        self.mapping, self.host, self.resources = mapping, host, resources
+    def __init__(self, mapping, host):
+        self.mapping, self.host = mapping, host
 
     @classmethod
-    def from_checkpoint(cls, directory, config, max_tokens, device):
-        from transformers import AutoTokenizer
-
-        from atom.model_loader.deepseek_v41 import engram_tables
-        from atom.model_ops.engram.mapping import (
-            CompressedTokenizer,
-            EngramConfig,
-            NgramHashMapping,
-        )
-
-        resources = ExitStack()
+    def from_tables(cls, tables, directory, config, max_tokens, device):
+        """Bind the tables the model's load left (`layer.EngramEmbed.table`,
+        by layer id) in the process that serves: page-locked, the TP group's
+        fallback voted and the device addresses taken (`EngramHost`), none of
+        which a load does. `directory`: the checkpoint: its schema is checked,
+        its tokenizer read, and its table files where the rows left cannot
+        serve the host gather."""
+        missing = sorted(set(config.engram_layer_ids) - set(tables))
+        if missing:
+            raise RuntimeError(
+                f"the model's load left no Engram table for layers {missing}"
+            )
+        check_checkpoint(directory, config)
+        tables = {layer: tables[layer] for layer in config.engram_layer_ids}
+        host = None
         try:
-            tables = resources.enter_context(engram_tables(directory, config))
             tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
             engram_config = EngramConfig.from_hf(config.to_dict())
             mapping = NgramHashMapping(
@@ -200,10 +212,24 @@ class EngramInputPreparer:
                 device,
                 device_lookup=EngramUva,
             )
-            resources.callback(host.shutdown)
-            return cls(mapping, host, resources)
+            if not host.uva and not all(t.whole for t in tables.values()):
+                # The host gather reads whole tables, and these are row ranges
+                # another process holds: let go of them and read the
+                # checkpoint's files, as a launch that loads from disk does
+                # (in the dict the prefetcher gathers from).
+                logger.info(
+                    "engram: no UVA lookup here and the tables are row ranges "
+                    "another process holds: this server reads them from the "
+                    "checkpoint's files (%s)",
+                    directory,
+                )
+                for table in tables.values():
+                    table.disable_uva()
+                tables.update(file_tables(directory, config))
+            return cls(mapping, host)
         except BaseException:
-            resources.close()
+            if host is not None:
+                host.shutdown()
             raise
 
     def prepare(
@@ -290,8 +316,4 @@ class EngramInputPreparer:
         )
 
     def close(self):
-        if self.resources is not None:
-            self.resources.close()
-            self.resources = None
-        else:
-            self.host.shutdown()
+        self.host.shutdown()

@@ -441,7 +441,7 @@ def iterator_over(tensors):
     """
     pairs = list(tensors.items() if isinstance(tensors, dict) else tensors)
 
-    def _iterator(path, disable_mmap, wants=None):
+    def _iterator(path, disable_mmap, wants=None, mapped=None):
         for name, tensor in pairs:
             if wants is None or wants(name):
                 yield name, tensor

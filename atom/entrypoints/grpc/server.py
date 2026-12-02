@@ -24,7 +24,11 @@ from google.protobuf.json_format import MessageToDict
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
-from atom.entrypoints.openai.protocol import CompletionRequest, resolve_prompt_token_ids
+from atom.entrypoints.openai.protocol import (
+    CompletionRequest,
+    ServerAborted,
+    resolve_prompt_token_ids,
+)
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
 from atom.entrypoints.openai.serving_chat import (
     declared_tools,
@@ -183,6 +187,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 "kv_transfer_output_meta_info": chunk.get("kv_transfer_params"),
             }
             await self._write(context, request, _complete(output))
+        except ServerAborted:
+            finished = True  # the engine ended it: nothing to abort there
+            raise
         finally:
             api.cleanup_stream(seq_id, aborted=not finished)
             api.cleanup_request(request_id)

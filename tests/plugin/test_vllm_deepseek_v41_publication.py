@@ -44,7 +44,8 @@ def _builder(*, speculative_tokens=2, max_tokens=12):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
-    builder.engram = None
+    # No Engram runtime in these tests: zero rows, as with dummy weights.
+    builder.engram, builder.dummy_weights = None, True
     return builder
 
 

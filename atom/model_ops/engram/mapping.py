@@ -96,6 +96,53 @@ class EngramConfig:
         return len(self.ngram_orders) * self.n_heads
 
 
+def head_vocab_sizes(cfg: EngramConfig) -> dict[int, np.ndarray]:
+    """One distinct prime per (layer, ngram order, head), in reference order.
+
+    The per-layer sums are checked against `engram_num_embeddings` from the
+    checkpoint config: they match only if the prime search ran in exactly the
+    same order, which makes this a real check that the row layout agrees with
+    the trained tables rather than a plausible-looking guess.
+    """
+    seen: set[int] = set()
+    sizes: dict[int, np.ndarray] = {}
+    for layer_id in cfg.layer_ids:
+        heads: list[int] = []
+        for _ in cfg.ngram_orders:
+            start = cfg.vocab_size - 1
+            for _ in range(cfg.n_heads):
+                prime = _next_prime(start, seen)
+                seen.add(prime)
+                heads.append(prime)
+                start = prime
+        sizes[layer_id] = np.asarray(heads, dtype=np.int64)
+
+    for layer_id, expected in zip(cfg.layer_ids, cfg.num_embeddings):
+        got = int(sizes[layer_id].sum())
+        if got != expected:
+            raise ValueError(
+                f"engram layer {layer_id}: derived {got} table rows but the "
+                f"checkpoint declares {expected}. The hash-head layout does "
+                f"not match the trained tables."
+            )
+    return sizes
+
+
+def shard_heads(num_heads: int, shards: int, rank: int) -> tuple[int, int]:
+    """`(first head, heads)` of a TP rank's shard of a table split by whole
+    hash heads over `shards` ranks; the last ranks may hold none."""
+    per = -(-num_heads // shards)
+    start = rank * per
+    return start, min(per, max(0, num_heads - start))
+
+
+def shard_rows(sizes: np.ndarray, head_start: int, heads: int) -> tuple[int, int]:
+    """The row range `[start, end)` of `heads` whole heads from `head_start`
+    (`sizes`: a layer's head vocab sizes); each head owns a contiguous range."""
+    start = int(sizes[:head_start].sum())
+    return start, start + int(sizes[head_start : head_start + heads].sum())
+
+
 class CompressedTokenizer:
     """Maps token ids onto a smaller vocabulary of normalized surface forms.
 
@@ -241,36 +288,7 @@ class NgramHashMapping:
         }
 
     def _derive_head_vocab_sizes(self) -> dict[int, np.ndarray]:
-        """One distinct prime per (layer, ngram order, head), in reference order.
-
-        The per-layer sums are checked against `engram_num_embeddings` from the
-        checkpoint config: they match only if the prime search ran in exactly the
-        same order, which makes this a real check that the row layout agrees with
-        the trained tables rather than a plausible-looking guess.
-        """
-        cfg = self.config
-        seen: set[int] = set()
-        sizes: dict[int, np.ndarray] = {}
-        for layer_id in cfg.layer_ids:
-            heads: list[int] = []
-            for _ in cfg.ngram_orders:
-                start = cfg.vocab_size - 1
-                for _ in range(cfg.n_heads):
-                    prime = _next_prime(start, seen)
-                    seen.add(prime)
-                    heads.append(prime)
-                    start = prime
-            sizes[layer_id] = np.asarray(heads, dtype=np.int64)
-
-        for layer_id, expected in zip(cfg.layer_ids, cfg.num_embeddings):
-            got = int(sizes[layer_id].sum())
-            if got != expected:
-                raise ValueError(
-                    f"engram layer {layer_id}: derived {got} table rows but the "
-                    f"checkpoint declares {expected}. The hash-head layout does "
-                    f"not match the trained tables."
-                )
-        return sizes
+        return head_vocab_sizes(self.config)
 
     def compress_tokens(self, input_ids, token_mask=None):
         tokens = self.tokenizer(input_ids)

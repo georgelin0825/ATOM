@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
 """Independent draft masks, ragged positions and the draft heads' checkpoint names.
 
-Every import here is plain torch, so a CPU-only runner checks all of it. The
-one case that needed a Triton kernel is `test_draft_attention.py`.
+The imports here are plain torch; a test that builds an AITER-backed layer
+skips where AITER is absent (`_rope`, `_draft_module`). The one case that
+needed a Triton kernel is `test_draft_attention.py`.
 """
 
+import functools
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 from atom.model_ops.deepseek_v41.draft_block import draft_step, rotate_rows
 from atom.models.deepseek_v4_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -35,11 +38,20 @@ def _draft_model():
     return _draft_module().DeepseekV41DSpark
 
 
+@functools.cache
+def _draft_module_anywhere():
+    """`_draft_module` for the tests that run none of its AITER layers:
+    against the stand-ins where AITER cannot run."""
+    with atom_without_aiter() as load:
+        return load("atom.models.deepseek_v41.dspark")
+
+
 def _draft_sharing(embed, noise_token_id=2):
-    model = _draft_model()
+    model = _draft_module_anywhere().DeepseekV41DSpark
     draft = model.__new__(model)
     torch.nn.Module.__init__(draft)
     draft.config = SimpleNamespace(dspark_noise_token_id=noise_token_id)
+    draft.noise_row = torch.nn.Parameter(torch.zeros(8), requires_grad=False)
     draft.share_with_target(SimpleNamespace(embed=embed, head=torch.nn.Identity()))
     return draft
 
@@ -47,8 +59,8 @@ def _draft_sharing(embed, noise_token_id=2):
 def _sharded_embedding(fill, dtype):
     """A rank's `VocabParallelEmbedding` (rows 2 and 3 of 4 over TP 2) whose
     module forward -- the custom all-reduce -- must never run."""
-    from atom.model_ops.embed_head import VocabParallelEmbedding
-
+    # The class the draft tells a sharded embedding by.
+    VocabParallelEmbedding = _draft_module_anywhere().VocabParallelEmbedding
     embed = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
     torch.nn.Module.__init__(embed)
     embed.tp_rank, embed.tp_size = 1, 2
@@ -60,65 +72,127 @@ def _sharded_embedding(fill, dtype):
     return embed
 
 
-def test_noise_row_binds_once_and_rebinds_with_a_new_target(monkeypatch):
+def test_noise_row_is_loaded_from_the_checkpoints_embedding_table(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     embed = torch.nn.Embedding.from_pretrained(torch.full((4, 8), 3.0))
     forward = Mock(wraps=embed.forward)
     monkeypatch.setattr(embed, "forward", forward)
     draft = _draft_sharing(embed)
 
-    row = draft._noise_embedding()
-    torch.testing.assert_close(row, torch.full((8,), 3.0))
-    assert not row.requires_grad
-    assert draft._noise_embedding() is row
-    forward.assert_called_once()
-    assert draft._embed_peer is None
+    # The loader hands the draft the whole table, under the draft's own name
+    # for the one row it keeps; the rest of the target's tensors are dropped.
+    assert draft.remap_mtp_weight_name("embed.weight") == "noise_row"
+    assert draft.remap_mtp_weight_name("mtp.0.attn.wo_a.weight") is not None
+    assert draft.remap_mtp_weight_name("head.weight") is None
+    table = torch.arange(32.0).reshape(4, 8)
+    draft._load_noise_row(draft.noise_row, table)
+    torch.testing.assert_close(draft.noise_row.data, table[2])
 
+    # It is the draft's own: the shared table is neither looked up for it nor
+    # asked again with another target.
+    row = draft._noise_embedding()
+    assert row is draft.noise_row and not row.requires_grad
     draft.share_with_target(
         SimpleNamespace(
             embed=torch.nn.Embedding.from_pretrained(torch.full((4, 8), 5.0)),
             head=torch.nn.Identity(),
         )
     )
-    torch.testing.assert_close(draft._noise_embedding(), torch.full((8,), 5.0))
+    assert draft._noise_embedding() is row
+    forward.assert_not_called()
 
 
-def test_noise_row_is_not_bound_under_graph_capture(monkeypatch):
+def _built_draft(monkeypatch):
+    """The draft through its own constructor, its stages and what they build
+    on stood in."""
+    dspark = _draft_module_anywhere()
+    for name, value in {
+        "DraftSrcBuffers": lambda *a: None,
+        "make_v4_quant_config": lambda *a, **k: None,
+        "converted_linear_spec": lambda args: None,
+        "build_attention_topology": lambda args: ["backbone", "stage"],
+        "DraftBlock": lambda *a, **k: torch.nn.Identity(),
+        "RotaryEmbedding": lambda *a, **k: None,
+    }.items():
+        monkeypatch.setattr(dspark, name, value)
+    args = SimpleNamespace(
+        num_nextn_predict_layers=1,
+        dspark_block_size=2,
+        sliding_window=4,
+        vocab_size=4,
+        dspark_n_routed_experts=2,
+        dspark_num_experts_per_tok=1,
+        fp4ptpc=False,
+        num_hidden_layers=1,
+        max_position_embeddings=16,
+        qk_rope_head_dim=4,
+        rope_theta=1.0,
+        hidden_size=8,
+        dspark_noise_token_id=2,
+    )
+    config = SimpleNamespace(
+        hf_config=args,
+        dspark=SimpleNamespace(draft_kv_dtype="bf16"),
+        max_num_seqs=2,
+        max_model_len=16,
+    )
+    return dspark.DeepseekV41DSpark(config)
+
+
+def test_the_noise_row_arrives_through_the_loader(monkeypatch):
+    from atom.model_loader.loading_core import load_weights_into_model
+
+    draft = _built_draft(monkeypatch)
+    draft.get_expert_mapping = list
+    table = torch.arange(32.0).reshape(4, 8)
+    tensors = {"embed.weight": table, "head.weight": torch.ones(2)}
+    loaded = load_weights_into_model(
+        model=draft,
+        model_name_or_path="<synthetic>",
+        hf_config=SimpleNamespace(num_hidden_layers=4),
+        spec_decode=True,
+        default_weight_loader=lambda param, w: param.data.copy_(w),
+        fuse_shared_expert=lambda *a: False,
+        is_rank0=lambda: True,
+        weights_iterator=lambda path, disable_mmap, wants, mapped: (
+            (name, t) for name, t in tensors.items() if wants(name)
+        ),
+    )
+    assert "noise_row" in loaded
+    torch.testing.assert_close(draft.noise_row.data, table[2])
+
+
+def test_the_embedding_is_not_bound_under_graph_capture(monkeypatch):
     capturing = [True]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     draft = _draft_sharing(torch.nn.Embedding.from_pretrained(torch.ones(4, 8)))
     with pytest.raises(RuntimeError, match="not under graph capture"):
         draft._noise_embedding()
     capturing[0] = False
-    torch.testing.assert_close(draft._noise_embedding(), torch.ones(8))
+    assert draft._noise_embedding() is draft.noise_row
 
 
-def test_sharded_noise_row_reads_the_owner_shard(monkeypatch):
-    dspark = _draft_module()
+def test_a_sharded_embedding_is_bound_to_its_owner_shards(monkeypatch):
+    dspark = _draft_module_anywhere()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp = SimpleNamespace(cpu_group=object(), device_group=object())
     monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
     embed = _sharded_embedding(4.0, torch.bfloat16)
-
-    def read(ids, out):
-        assert ids.tolist() == [3]
-        return out.fill_(7.0)
-
-    peer = Mock(side_effect=read)
+    peer = Mock(side_effect=AssertionError("the noise row is not read from it"))
     bind = Mock(return_value=peer)
     monkeypatch.setattr(dspark, "shared_peer_embedding", bind)
     draft = _draft_sharing(embed, noise_token_id=3)
 
-    torch.testing.assert_close(
-        draft._noise_embedding(), torch.full((8,), 7.0, dtype=torch.bfloat16)
-    )
+    assert draft._noise_embedding() is draft.noise_row
     bind.assert_called_once_with(embed, tp.cpu_group)
     assert draft._embed_peer is peer
 
 
 @pytest.mark.parametrize("refusal", ["unmapped", "fp32"])
-def test_sharded_noise_row_falls_back_to_nccl(monkeypatch, refusal):
-    dspark = _draft_module()
+def test_a_sharded_embedding_without_the_mapping_keeps_the_noise_row(
+    monkeypatch, refusal
+):
+    dspark = _draft_module_anywhere()
     MonoUnsupported = dspark.MonoUnsupported
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -130,23 +204,10 @@ def test_sharded_noise_row_falls_back_to_nccl(monkeypatch, refusal):
         Mock(side_effect=MonoUnsupported("no IPC")),
     )
     dtype = torch.float32 if refusal == "fp32" else torch.bfloat16
-    embed = _sharded_embedding(4.0, dtype)
+    draft = _draft_sharing(_sharded_embedding(4.0, dtype), noise_token_id=3)
 
-    def lookup(ids, weight, start, end):
-        assert (start, end) == (2, 4)
-        return weight[ids - start].clone()
-
-    reduced = []
-    monkeypatch.setattr(dspark, "masked_embedding", lookup)
-    monkeypatch.setattr(
-        dspark.dist, "all_reduce", lambda t, group: reduced.append(group)
-    )
-    draft = _draft_sharing(embed, noise_token_id=3)
-
-    torch.testing.assert_close(
-        draft._noise_embedding(), torch.full((8,), 4.0, dtype=dtype)
-    )
-    assert reduced == [tp.device_group]
+    # No collective and no lookup: the row came with the draft's weights.
+    assert draft._noise_embedding() is draft.noise_row
     assert draft._embed_peer is None
     if refusal == "fp32":
         dspark.shared_peer_embedding.assert_not_called()

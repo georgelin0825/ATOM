@@ -3,12 +3,37 @@
 """A model's mono runner, as its routing wrapper holds it."""
 
 import logging
+import weakref
 
 import torch
 
 from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
+
+# This process's mono paths while they live (a model's decode runner, the LM
+# head launch): each says `enabled`.
+_paths: weakref.WeakSet = weakref.WeakSet()
+# The models a mono installer wrapped, while they live.
+_wrapped: weakref.WeakSet = weakref.WeakSet()
+
+
+def register(path) -> None:
+    """``path`` (it says ``enabled``) is one of this process's mono paths."""
+    _paths.add(path)
+
+
+def wrapped(model) -> None:
+    """A mono installer returned ``model`` around the one it was given: its
+    kernels may serve for as long as it lives, whatever turns off later."""
+    _wrapped.add(model)
+
+
+def serves() -> bool:
+    """Whether mono kernels may serve this process's model. They may read
+    copies of the weights made when they were bound, which a write in place
+    does not reach: whoever writes them asks first."""
+    return bool(_wrapped) or any(path.enabled for path in _paths)
 
 
 class LazyRunner:
@@ -28,6 +53,7 @@ class LazyRunner:
         self._create, self.what = create, what
         self.runner = None
         self.enabled = True
+        register(self)
         # widths already reported; the runners memoize their own refusals, so
         # without this the per-step retry would log the same line every step
         self._reported: set[tuple] = set()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The cache key: the checkpoint and the drafter's, the model's HF config, the
 shard a rank holds, the quantization config, and the launch options and
 environment variables listed here as changing what loading produces. Nothing
@@ -16,7 +17,7 @@ import os
 
 from torch import nn
 
-from atom.model_loader.weight_cache.values import _fp, _json
+from atom.model_loader.weight_cache.values import _fp, _norm
 from atom.model_loader.weight_iterator import _MAX_SAFETENSORS_HEADER_BYTES
 from atom.model_loader.weight_utils import local_model_dir
 
@@ -41,6 +42,9 @@ _CONFIG_FIELDS = (
     "dcp_config.indexer_dcp_only",
     # Whether loading keeps a DCP-wide copy of the MLA value projection.
     "dcp_config.enable_project_before_merge",
+    # How many expert slots a rank holds, and whether its servers move them.
+    "eplb_enable",
+    "eplb_config.num_redundant_experts",
 )
 # The environment variables that do, under the same rule.
 _ENV_VARS = (
@@ -67,6 +71,8 @@ _ENV_VARS = (
     "ATOM_MHC_USE_BF16",
     "ATOM_MLA_ABSORB_BF16",
     "ATOM_USE_TRITON_MXFP4_BMM",
+    # Whether online quantization takes each rank's shard by itself.
+    "ATOM_ONLINE_QUANT_STREAMING",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
     # Whether loading realigns a fused norm's quantization to the layer after.
@@ -128,6 +134,24 @@ def _setting(config, name: str) -> str:
     return str(config)
 
 
+# Config fields that say where and how its file was saved, not what the model
+# is: a checkpoint saved again (fine-tuned) differs in them. Not its dtype:
+# the model is built in it.
+_SOURCE_FIELDS = (
+    "_name_or_path",
+    "_commit_hash",
+    "transformers_version",
+    "use_cache",
+)
+
+
+def _without_source(value):
+    """A config dict without `_SOURCE_FIELDS`, in its sub-configs too."""
+    if not isinstance(value, dict):
+        return value
+    return {k: _without_source(v) for k, v in value.items() if k not in _SOURCE_FIELDS}
+
+
 def compute_key(config, rank: int) -> dict:
     """Which checkpoint, drafter and shard, and the listed settings. Taken
     before a load, by the daemon and by a server alike: files that change
@@ -139,6 +163,7 @@ def compute_key(config, rank: int) -> dict:
         hf_dict = hf.to_dict()
     except Exception:  # noqa: BLE001
         hf_dict = vars(hf)
+    hf_dict = _without_source(hf_dict)
     pc = config.parallel_config
     spec = config.speculative_config
     quant = config.quant_config
@@ -154,13 +179,16 @@ def compute_key(config, rank: int) -> dict:
             if spec
             else None
         ),
-        "hf_config": hashlib.sha256(_json(hf_dict).encode()).hexdigest(),
+        # Field by field: a difference is named, not two hashes.
+        "hf_config": _norm(hf_dict),
         "rank": rank,
         # The shard a rank holds depends on the whole layout (EP spans DP).
         "parallel": {
             "tp": config.tensor_parallel_size,
             "tp_world": config.tp_world_size,
             "pcp": config.pcp_group_size,
+            "pp": config.pipeline_parallel_size,
+            "pp_rank": pc.pipeline_parallel_rank,
             "dp": pc.data_parallel_size,
             "dp_rank": pc.data_parallel_rank,
             "dp_attention": bool(config.enable_dp_attention),
@@ -173,15 +201,18 @@ def compute_key(config, rank: int) -> dict:
     }
 
 
-def _diff_key(daemon: dict, client: dict, prefix: str = "") -> list[str]:
-    """Differences between two nested dicts (key, structure)."""
+def _diff_key(
+    daemon: dict, client: dict, prefix: str = "", say: str = "daemon={} client={}"
+) -> list[str]:
+    """Differences between two nested dicts (key, structure); ``say``: how a
+    pair of values that differ reads."""
     diffs = []
     for k in sorted(set(daemon) | set(client)):
         a, b = daemon.get(k, "<missing>"), client.get(k, "<missing>")
         if isinstance(a, dict) and isinstance(b, dict):
-            diffs += _diff_key(a, b, f"{prefix}{k}.")
+            diffs += _diff_key(a, b, f"{prefix}{k}.", say)
         elif a != b:
-            diffs.append(f"{prefix}{k}: daemon={str(a)[:120]} client={str(b)[:120]}")
+            diffs.append(f"{prefix}{k}: " + say.format(str(a)[:120], str(b)[:120]))
     return diffs
 
 

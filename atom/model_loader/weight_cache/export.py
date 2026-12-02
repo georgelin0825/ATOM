@@ -19,6 +19,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from atom.model_loader.online_quant_streaming import streams_online_quant
 from atom.model_loader.weight_cache.values import (
     _MODULE_INTERNALS,
     _attrs,
@@ -34,7 +35,9 @@ from atom.model_loader.weight_cache.values import (
     config_objects,
     safe_fp,
 )
+from atom.model_loader.weight_dispatch import LOAD_NAMES_ATTR
 from atom.model_loader.weight_utils import swap_param
+from atom.model_ops.engram import host_memory
 
 _DEEP_DEPTH = 6  # how far below a module the fingerprints of unwalked objects go
 _STATE = ("atom", "aiter")  # the packages whose globals process_snapshot covers
@@ -58,16 +61,23 @@ def snapshot(model: nn.Module, config=None) -> dict:
         if is_module:
             entry["type"] = f"{type(obj).__module__}.{type(obj).__qualname__}"
             # Parameters are always exported, so their identity is enough (not
-            # held: loading frees the ones it replaces).
+            # held: loading frees the ones it replaces). Not of a module that
+            # is quantized as its weights arrive: that swaps its Parameters'
+            # data, which a weak reference forbids. They count as replaced.
+            ref = _swapped if streams_online_quant(obj) else weakref.ref
             entry["params"] = {
-                k: None if p is None else weakref.ref(p)
-                for k, p in obj._parameters.items()
+                k: None if p is None else ref(p) for k, p in obj._parameters.items()
             }
             entry["buffers"] = {k: _fp(b) for k, b in obj._buffers.items()}
         walk[path] = entry
     deep, held = _unwalked(model)
     held += [obj for _, obj in config_objects(config)] if config is not None else []
     return {"walk": walk, "deep": deep, "held": held}
+
+
+def _swapped(p):
+    """In place of a weak reference to ``p``: one that names nothing."""
+    return lambda: None
 
 
 def _by_address(fp) -> bool:
@@ -119,13 +129,16 @@ _MAX_HOST_BYTES = 256 << 20  # host tensors travel in the payload
 class _Exporter:
     """What one export sends. Tensors as views of whole storages, so aliasing
     survives: device ones shared over IPC (``views``), host ones sent by
-    value (``host``). And which objects a client has (``paths``, ``existed``)
-    or gets (``created``)."""
+    value (``host``), or, where they lie in shared rows
+    (``host_memory.share_rows``), by the handle a server maps them with
+    (``rows``). And which objects a client has (``paths``, ``existed``) or
+    gets (``created``)."""
 
     def __init__(self, paths: dict[int, str] | None = None, existed=None):
         self.views: dict[int, torch.Tensor] = {}  # device storages as uint8
         self.host: dict[str, tuple[torch.Tensor, bool]] = {}  # (bytes, pinned)
         self.host_bytes = 0
+        self.rows: dict[str, tuple] = {}  # shared rows: (bytes, their handle)
         self.int64s: list[torch.Tensor] = []  # may be tables of addresses
         # What a client has too, its own: the modules and objects loading
         # left at their walk paths (id -> path).
@@ -153,8 +166,8 @@ class _Exporter:
         # An address in this process's memory means nothing in a client.
         spans = [(ptr, ptr + v.numel()) for ptr, v in self.views.items()]
         spans += [
-            (int(k[len("host:") :]), int(k[len("host:") :]) + b.numel())
-            for k, (b, _) in self.host.items()
+            (int(k.partition(":")[2]), int(k.partition(":")[2]) + b.numel())
+            for k, (b, _) in (*self.host.items(), *self.rows.items())
         ]
         spans.sort()
         starts, end = [lo for lo, _ in spans], max((hi for _, hi in spans), default=0)
@@ -186,9 +199,13 @@ class _Exporter:
         whole = torch.empty(0, dtype=torch.uint8, device=t.device).set_(
             st, 0, (st.nbytes(),), (1,)
         )
+        shared = None if t.is_cuda else host_memory.shared_rows(whole)
         if t.is_cuda:
             key = st.data_ptr()
             self.views.setdefault(key, whole)
+        elif shared is not None:
+            key = f"rows:{st.data_ptr()}"
+            self.rows[key] = (whole, shared[0])
         else:
             key = f"host:{st.data_ptr()}"
             if key not in self.host:
@@ -207,9 +224,10 @@ class _Exporter:
 
 
 def _pack(v: Any, ex: _Exporter, depth: int = 0):
-    """``v`` as it travels: ("T", meta) a tensor, ("R", name) a module-level
-    function or class, ("V", value) a plain value, ("P", path) the client's
-    own object at a walk path, ("B", path, name) a bound method of one,
+    """``v`` as it travels: ("T", meta[, attributes]) a tensor, ("R", name) a
+    module-level function or class, ("V", value) a plain value, ("P", path)
+    the client's own object at a walk path, ("B", path, name) a bound method
+    of one,
     ("O", class, n, attributes) an object loading created and ("M", n) that
     one again, ("C", is_tuple, items) and ("D", items) containers. Raises
     _Unshippable, and then nothing in ``v`` counts as sent."""
@@ -224,7 +242,13 @@ def _pack(v: Any, ex: _Exporter, depth: int = 0):
 
 def _packed(v: Any, ex: _Exporter, depth: int):
     if isinstance(v, torch.Tensor):
-        return ("T", ex.tensor(v))
+        # With the attributes loading gave it (a weight's layout flag), as a
+        # parameter's travel; what cannot travel is the client's own.
+        attrs = []
+        for k, x in vars(v).items():
+            with contextlib.suppress(_Unshippable):
+                attrs.append((k, _pack(x, ex, depth + 1)))
+        return ("T", ex.tensor(v), attrs) if attrs else ("T", ex.tensor(v))
     ref = _ref_name(v)
     if ref:
         return ("R", ref)  # a module-level function or class, by name
@@ -260,7 +284,10 @@ def _unpack(p, make, resolve=None, created=None):
     ``created``: the objects rebuilt so far, by number."""
     kind = p[0]
     if kind == "T":
-        return make(p[1])
+        t = make(p[1])
+        for k, x in p[2] if len(p) > 2 else ():
+            setattr(t, k, _unpack(x, make, resolve, created))
+        return t
     if kind == "V":
         return p[1]
     if kind == "R":
@@ -285,6 +312,8 @@ def _metas(p):
     """The tensors in a packed value."""
     if p[0] == "T":
         yield p[1]
+        for _, x in p[2] if len(p) > 2 else ():
+            yield from _metas(x)
     elif p[0] == "C":
         for x in p[2]:
             yield from _metas(x)
@@ -356,6 +385,8 @@ def build_export(model: nn.Module, before: dict, after: dict) -> dict:
                 meta["replaced"] = was is None or was() is not p
                 meta["pattrs"] = {}
                 for a, v in vars(p).items():
+                    if a == LOAD_NAMES_ATTR:
+                        continue  # the loader's, for its messages: by shard order
                     # What cannot travel (a loader closure) is the client's own.
                     with contextlib.suppress(_Unshippable):
                         meta["pattrs"][a] = _pack(v, ex)
@@ -387,8 +418,34 @@ def build_export(model: nn.Module, before: dict, after: dict) -> dict:
         "plan": plan,
         "views": ex.views,
         "host": ex.host,
+        **_rows(ex),
         "unshippable": unshippable + ex.unshippable(),
     }
+
+
+def _rows(ex: _Exporter) -> dict:
+    """An export's shared rows: the handles a server maps them with
+    (``rows``), and their bytes, which stay with the daemon (``row_views``)."""
+    return {
+        "rows": {k: handle for k, (_, handle) in ex.rows.items()},
+        "row_views": {k: whole for k, (whole, _) in ex.rows.items()},
+    }
+
+
+def plan_storages(plan: dict) -> dict[str, set]:
+    """The storages (their keys) that what is at each of ``plan``'s places
+    lies in."""
+    out = {}
+    for path, item in plan.items():
+        packed = list(item["attrs"].values())
+        keys = set()
+        for meta in (*item["params"].values(), *item["buffers"].values()):
+            if meta is not None:
+                keys.add(meta.get("storage"))
+                packed += meta.get("pattrs", {}).values()
+        keys.update(m.get("storage") for p in packed for m in _metas(p))
+        out[path] = keys - {None}
+    return out
 
 
 def leave_out(export: dict, paths: set[str]) -> list[str]:
@@ -400,16 +457,9 @@ def leave_out(export: dict, paths: set[str]) -> list[str]:
     lost = [p for p in dropped if "::" in p]
     for p in dropped:
         del plan[p]
-    used = set()
-    for item in plan.values():
-        packed = list(item["attrs"].values())
-        for meta in (*item["params"].values(), *item["buffers"].values()):
-            if meta is not None:
-                used.add(meta.get("storage"))
-                packed += meta.get("pattrs", {}).values()
-        used.update(m.get("storage") for p in packed for m in _metas(p))
-    export["views"] = {k: v for k, v in export["views"].items() if k in used}
-    export["host"] = {k: v for k, v in export["host"].items() if k in used}
+    used = set().union(*plan_storages(plan).values())
+    for kind in ("views", "host", "rows", "row_views"):
+        export[kind] = {k: v for k, v in export[kind].items() if k in used}
     return lost
 
 
@@ -492,6 +542,7 @@ def process_export(states: list[dict]) -> dict:
         "changes": changes,
         "views": ex.views,
         "host": ex.host,
+        **_rows(ex),
         "unshippable": unshippable + ex.unshippable(),
     }
 
@@ -536,6 +587,14 @@ def _maker(export: dict, device: torch.device):
     mapped = sum(s.nbytes() for s in storages.values())
     for key, (data, pinned) in export["host"].items():
         storages[key] = (data.pin_memory() if pinned else data).untyped_storage()
+    for key, handle in export["rows"].items():
+        data = host_memory.map_rows(handle)
+        if data is None:
+            raise RuntimeError(
+                "the daemon's shared host rows cannot be mapped here (another "
+                "PID namespace, or their holder has gone)"
+            )
+        storages[key] = data.untyped_storage()
 
     def make(meta: dict) -> torch.Tensor:
         if meta.get("empty"):
@@ -577,13 +636,189 @@ def apply_process(export: dict, device: torch.device) -> int:
 def apply_export(model: nn.Module, export: dict, device: torch.device) -> int:
     """Point ``model`` (built on meta) at the daemon's tensors. Returns bytes mapped."""
     make, mapped = _maker(export, device)
+    install(model, export["plan"], make)
+    return mapped
+
+
+def _rewrite(meta: dict, t, make, where: str) -> int:
+    """Write tensor ``t`` where the daemon holds the tensor ``meta`` names.
+    Returns the bytes written."""
+    is_tensor = isinstance(t, torch.Tensor)
+    got = (tuple(t.shape), t.dtype) if is_tensor else type(t).__name__
+    if got != (tuple(meta["shape"]), meta["dtype"]):
+        raise ValueError(
+            f"{where}: {got}, held as {tuple(meta['shape'])} {meta['dtype']}"
+        )
+    if meta.get("empty"):
+        return 0
+    if t.is_meta:
+        raise ValueError(f"{where}: nothing was loaded there")
+    held = make(meta)
+    if isinstance(meta["storage"], str) and not _in_rows(meta):
+        # Servers have a host tensor by value: it cannot change under them.
+        if not torch.equal(held, t.detach().to(held.device)):
+            raise ValueError(f"{where}: a host tensor holds other values")
+        return 0
+    if held.data_ptr() != t.data_ptr():  # else loaded where it is held
+        held.copy_(t.detach())
+    return held.numel() * held.element_size()
+
+
+def _in_rows(meta: dict) -> bool:
+    """Whether an exported tensor lies in shared host rows, which servers
+    map: written in place, as a device tensor is."""
+    return str(meta.get("storage", "")).startswith("rows:")
+
+
+def held_rows(plan: dict) -> dict[str, set]:
+    """The shared host rows (their storage keys) the attributes at each of
+    ``plan``'s places hold."""
+    held = {}
+    for path, item in plan.items():
+        keys = {
+            m["storage"]
+            for packed in item["attrs"].values()
+            for m in _metas(packed)
+            if _in_rows(m)
+        }
+        if keys:
+            held[path] = keys
+    return held
+
+
+def _objects(packed, made: set, used: set) -> None:
+    """The objects loading created that a packed value carries (``made``,
+    "O") and refers to again (``used``, "M"), by number."""
+    kind = packed[0]
+    if kind == "M":
+        used.add(packed[1])
+        return
+    if kind == "O":
+        made.add(packed[2])
+    if kind == "C":
+        inner = packed[2]
+    elif kind in ("D", "O"):
+        inner = [x for _, x in packed[-1]]
+    elif kind == "T" and len(packed) > 2:
+        inner = [x for _, x in packed[2]]
+    else:
+        return
+    for x in inner:
+        _objects(x, made, used)
+
+
+def split_objects(plan: dict) -> list[str]:
+    """The places of ``plan``, a part of an export's, that cannot be
+    installed by themselves: they hold an object loading created that another
+    part carries, or, in an attribute over shared host rows (`install_rows`
+    gives those one at a time), another attribute."""
+    made, used, alone = set(), {}, []
+    for path, item in plan.items():
+        metas = [m for m in item["params"].values() if m is not None]
+        packs = [p for m in metas for p in m["pattrs"].values()]
+        for packed in (*packs, *item["attrs"].values()):
+            mine, refs = set(), set()
+            _objects(packed, mine, refs)
+            made |= mine
+            used.setdefault(path, set()).update(refs)
+            if refs - mine and any(_in_rows(m) for m in _metas(packed)):
+                alone.append(path)
+    return sorted({p for p, refs in used.items() if refs - made} | set(alone))
+
+
+def install_rows(model: nn.Module, plan: dict, make) -> None:
+    """Give ``model`` the attributes of ``plan`` that hold shared host rows,
+    before a load of its: a loader writes rows that are held where they are
+    (the convention of a host table's row loader)."""
+    for path in held_rows(plan):
+        obj = _resolve(model, path)
+        for k, packed in plan[path]["attrs"].items():
+            if any(_in_rows(m) for m in _metas(packed)):
+                vars(obj)[k] = _unpack(packed, make, lambda p: _resolve(model, p), {})
+
+
+def _rewrite_packed(packed, value, make, where: str) -> int:
+    """`_rewrite` for a packed value (`_pack`) and what another load of the
+    same model left in its place; raises where they are not alike."""
+    kind = packed[0]
+    if kind == "T":
+        written = _rewrite(packed[1], value, make, where)
+        for k, x in packed[2] if len(packed) > 2 else ():
+            written += _rewrite_packed(x, vars(value).get(k), make, f"{where}.{k}")
+        return written
+    if kind == "V":
+        # By fingerprint: arrays compare elementwise with `!=`.
+        if type(value) is not type(packed[1]) or _fp(value) != _fp(packed[1]):
+            raise ValueError(
+                f"{where}: {str(value)[:60]}, held as {str(packed[1])[:60]}"
+            )
+    elif kind == "C":
+        if not isinstance(value, (list, tuple)) or len(value) != len(packed[2]):
+            raise ValueError(f"{where}: not the {len(packed[2])} items held")
+        return sum(
+            _rewrite_packed(p, v, make, f"{where}[{i}]")
+            for i, (p, v) in enumerate(zip(packed[2], value))
+        )
+    elif kind in ("D", "O"):
+        items = value if kind == "D" else vars(value)
+        if not isinstance(items, dict) or set(items) != {k for k, _ in packed[-1]}:
+            raise ValueError(f"{where}: other entries than the ones held")
+        return sum(
+            _rewrite_packed(p, items[k], make, f"{where}.{k}") for k, p in packed[-1]
+        )
+    return 0  # a name, a path or an object sent before: nothing of its own
+
+
+def refill(model: nn.Module, plan: dict, make) -> int:
+    """Write what ``model`` holds at ``plan``'s places into the tensors
+    ``make`` gives for them: a daemon's, which serves another checkpoint of
+    the model under that plan. Returns the bytes written. Raises ValueError
+    where loading left anything but other values in device tensors and
+    shared host rows."""
+    written = 0
+    for path, item in plan.items():
+        obj = _resolve(model, path)
+        where = path or "<root>"
+        held = (
+            {"param": obj._parameters, "buffer": obj._buffers}
+            if isinstance(obj, nn.Module)
+            else {}
+        )
+        for kind, k in item["delete"]:
+            if k in held.get(kind, vars(obj)):
+                raise ValueError(f"{where}.{k}: there, and not when it was held")
+        for k, meta in item["params"].items():
+            p = obj._parameters.get(k)
+            if meta is None or p is None:
+                if meta is not p:
+                    raise ValueError(f"{where}.{k}: a parameter on one side only")
+                continue
+            written += _rewrite(meta, p, make, f"{where}.{k}")
+            for a, packed in meta["pattrs"].items():
+                written += _rewrite_packed(
+                    packed, vars(p).get(a), make, f"{where}.{k}.{a}"
+                )
+        for k, meta in item["buffers"].items():
+            b = obj._buffers.get(k)
+            if meta is None or b is None:
+                if meta is not b:
+                    raise ValueError(f"{where}.{k}: a buffer on one side only")
+                continue
+            written += _rewrite(meta, b, make, f"{where}.{k}")
+        for k, packed in item["attrs"].items():
+            written += _rewrite_packed(packed, vars(obj).get(k), make, f"{where}.{k}")
+    return written
+
+
+def install(model: nn.Module, plan: dict, make) -> None:
+    """Point ``model`` at the tensors ``make`` gives for ``plan``'s places."""
     created = {}
 
     def unpack(packed):
         return _unpack(packed, make, lambda path: _resolve(model, path), created)
 
     filled = {}  # id(Parameter the model was built with) -> where its data is
-    for path, item in export["plan"].items():
+    for path, item in plan.items():
         obj = _resolve(model, path)
         is_module = isinstance(obj, nn.Module)
         d = vars(obj)
@@ -609,7 +844,6 @@ def apply_export(model: nn.Module, export: dict, device: torch.device) -> int:
                     f"{path}.{k}: attribute shadows a parameter, buffer or submodule"
                 )
             d[k] = unpack(packed)
-    return mapped
 
 
 def _leftover_meta(model: nn.Module) -> list[str]:

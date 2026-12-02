@@ -322,6 +322,16 @@ def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_a_request_the_server_ended_is_a_503_with_nothing_left_to_abort(serve, stream):
+    # A weight cache daemon's stop: the engine ended the request itself.
+    why = "other weights are loaded"
+    engine = FakeEngine([([5], None), ([], "server_abort: " + why)])
+    error = _generate(serve(engine), stream=stream)[-1].error
+    assert error.http_status == 503 and error.message.endswith(why)
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_abort_ends_the_call_and_every_sibling(serve, stream):
     engine = FakeEngine([([5], None)])  # the seqs run on after their first step
     servicer = serve(engine)

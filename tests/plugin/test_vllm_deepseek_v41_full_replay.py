@@ -103,7 +103,9 @@ def _builder(
         v41_graphs_enabled=True,
         config=SimpleNamespace(enable_tbo=False),
     )
-    builder.engram = None
+    # No Engram runtime unless a test binds one: zero rows, as with dummy
+    # weights.
+    builder.engram, builder.dummy_weights = None, True
     return builder
 
 

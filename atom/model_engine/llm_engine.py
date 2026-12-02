@@ -13,10 +13,13 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.engine_utility import WEIGHTS_IN_USE_CMD, WEIGHTS_STOPPED_CMD
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
+from atom.model_engine.request import SERVER_ABORT_REASON, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
+from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams
 from atom.structured_output import is_structured
@@ -93,9 +96,51 @@ def prepare_config(model, tokenizer=None, **kwargs):
 
 class LLMEngine:
 
+    def _weights_stopped(self, rewrite: bool, why: str | None = None, undo=False):
+        """A weight cache daemon's stop, for the engines. With ``why`` every
+        request they have ends as that (the clients' error); those that come
+        after wait until the weights are in use again. With ``undo`` they undo
+        what they did to the weights since their load: returns what."""
+        replies = self.core_mgr.broadcast_utility_command_sync(
+            WEIGHTS_STOPPED_CMD,
+            rewrite=rewrite,
+            abort=None if why is None else SERVER_ABORT_REASON + why,
+            undo=undo,
+        )
+        if undo:
+            return replies[0]["result"]  # every engine's runners undo the same
+        if why is not None:
+            ended = [reply["aborted"] for reply in replies]
+            ran, waited = sum(n[0] for n in ended), sum(n[1] for n in ended)
+            logger.warning(
+                f"[weight-cache] ended {ran + waited} request(s) ({ran} running, "
+                f"{waited} waiting): {why}; new ones wait"
+            )
+
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        # Whether this engine's launch uses a weight cache daemon: asked once,
+        # before its engines start, whose ranks then map that daemon's weights.
+        self._weight_session = (
+            envs.ATOM_PRELOAD == "server"
+            and weight_session.open_session(config, model, kwargs)
+        )
+        if envs.ATOM_PRELOAD == "daemon":
+            logger.warning(
+                "ATOM_PRELOAD=daemon starts a weight cache daemon only from the "
+                "API server: this engine runs as without it"
+            )
+        try:
+            self._start(config, kwargs)
+        except BaseException:
+            # No engine came of it: what it started is closed, and its session
+            # is not left for the next one of this process to find taken.
+            self.close()
+            raise
+
+    def _start(self, config, kwargs) -> None:
+        """The rest of `__init__`, once the weight cache session is asked."""
         self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
@@ -104,6 +149,14 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        if self._weight_session:
+            # The daemon's `stop` and `load` reach the engines from here on,
+            # unless the session is no longer this engine's.
+            tell = self.core_mgr.broadcast_utility_command_sync
+            self._weight_session = weight_session.serve_notices(
+                self._weights_stopped,
+                lambda changed: tell(WEIGHTS_IN_USE_CMD, changed=changed),
+            )
         self._structured_preflight = WorkerGrammarPreflight(
             self, self.tokenizer, config
         )
@@ -128,6 +181,9 @@ class LLMEngine:
 
     def close(self):
         """Shut down engine and release all GPU resources."""
+        if getattr(self, "_weight_session", False):
+            # Its daemon counts this launch among its servers no more.
+            weight_session.close_session()
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
         if hasattr(self, "core_mgr"):
@@ -273,6 +329,16 @@ class LLMEngine:
         self.core_mgr.broadcast_utility_command_sync("clear_kv_cache")
         return True
 
+    @staticmethod
+    def _in_order(outputs: dict) -> list:
+        """What `generate` returns: the outputs by sequence id. Raises for a
+        request the server ended itself: its text is cut short."""
+        for out in outputs.values():
+            why = server_abort(out["finish_reason"])
+            if why is not None:
+                raise RuntimeError(f"the server ended a request: {why}")
+        return [outputs[seq_id] for seq_id in sorted(outputs)]
+
     def generate(
         self,
         prompts: list[str],
@@ -303,8 +369,7 @@ class LLMEngine:
             outs = self.io_processor.postprocess(seqs)
             outputs.update(outs)
 
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs)]
-        return outputs
+        return self._in_order(outputs)
 
     def generate_multimodal(
         self,
@@ -328,8 +393,7 @@ class LLMEngine:
             outs = self.io_processor.postprocess(seqs)
             outputs.update(outs)
 
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs)]
-        return outputs
+        return self._in_order(outputs)
 
     def start_profile(self):
         self.core_mgr.broadcast_utility_command_sync("start_profile")

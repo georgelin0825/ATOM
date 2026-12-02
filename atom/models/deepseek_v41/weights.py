@@ -2,7 +2,8 @@
 """Native checkpoint schema, tensor ownership and bounded TP/EP loading.
 
 Model math does not open checkpoints. This module accounts for every published
-tensor, including explicit draft/vision exclusions and host-owned Engram tables.
+tensor, including explicit draft/vision exclusions and the Engram tables, which
+stay in host memory.
 """
 
 import json
@@ -36,12 +37,11 @@ def shared_tensor(path, name: str) -> torch.Tensor:
     """Tensor `name` of safetensors file `path`, as a read-only view of a
     shared mapping of the file (`MAP_SHARED`, `PROT_READ`).
 
-    For the Engram tables, copied from it into page-locked memory
-    (`engram.host_memory.pin_rows`). A shared read-only mapping is the page
-    cache itself, the same pages for every process, and the pages a copy
-    has read are clean file pages it can drop from the process as it goes
-    (`host_memory._source_dropper`). Writing through the view faults;
-    nothing writes a table. The mapping lives as long as a tensor over it.
+    For the Engram tables a server reads from the checkpoint's files itself
+    (`CheckpointReader.engram_tables`). A shared read-only mapping is the page
+    cache itself, the same pages for every process. Writing through the view
+    faults; nothing writes these. The mapping lives as long as a tensor over
+    it.
     """
     with open(path, "rb") as stream:
         header_size = struct.unpack("<Q", stream.read(8))[0]
@@ -324,7 +324,7 @@ def build_weight_manifest(
     for spec in schema.values():
         if spec.scope == "engram_table":
             action = "host" if "backbone" in scopes else "skip"
-            result.append(LocalWeight(spec, None, action, "Engram mmap provider"))
+            result.append(LocalWeight(spec, None, action, "Engram table, host memory"))
             continue
         if spec.scope not in scopes:
             result.append(
@@ -379,8 +379,11 @@ def build_weight_manifest(
 class CheckpointReader:
     """Lazy CPU safetensors mappings; only a requested rank's slice is copied.
 
-    Keep this reader alive while using its Engram tables. No GPU device context
-    is used when mapping the tables, and generic parameter loading excludes them.
+    Its Engram tables (`engram_tables`) are mappings of their own and outlive
+    it; no GPU device context is used when mapping them. A model's load takes
+    the tables through the generic loader (`engram.device.layer.EngramEmbed`);
+    these are for a reader of the files themselves
+    (`model_loader.deepseek_v41.file_tables`).
     """
 
     def __init__(self, directory, schema):

@@ -30,7 +30,10 @@ from test_pd_chunked_transfer import (
     publish,
 )
 
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import (
+    KVConnectorOutput,
+    produced_no_handoff,
+)
 
 TRANSFER = "early-xfer"
 
@@ -1462,11 +1465,87 @@ def test_early_answer_carries_the_pp_size(monkeypatch, api):
         ("aborted", False),
         ("unschedulable: too long", False),
         ("logprob_error", False),
+        ("server_abort: other weights are loaded", False),
         (None, False),
     ],
 )
 def test_prefill_success_follows_the_engine_leave_reason(api, reason, ok):
     assert api._prefill_succeeded(reason) is ok
+
+
+@pytest.mark.parametrize(
+    "reason,nothing",
+    [
+        ("length", False),
+        ("aborted", True),
+        ("unschedulable: too long", True),
+        ("server_abort: other weights are loaded", True),
+    ],
+)
+def test_a_request_that_ended_early_has_nothing_to_hand_off(reason, nothing):
+    # Its prefill completed: only the reason tells a producer (either backend).
+    seq = SimpleNamespace(leave_reason=reason, prefill_completed=True)
+    assert produced_no_handoff(seq) is nothing
+
+
+def test_a_producer_hands_nothing_off_for_a_request_the_server_ended(
+    monkeypatch, seq_factory
+):
+    """A weight cache daemon's `stop` preempts what runs, which frees its
+    blocks, and ends it (`EngineCore.abort_requests`)."""
+    import numpy as np
+    from conftest import MockConfig
+
+    from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+    from atom.sampling_params import SamplingParams
+
+    sched = Scheduler(MockConfig(num_kvcache_blocks=100, kv_cache_block_size=4))
+    producer = make_scheduler_connector(monkeypatch, True, early=False)
+    sched.kv_connector = producer
+    seq = seq_factory(
+        list(range(10)),
+        sampling_params=SamplingParams(max_tokens=20, ignore_eos=True),
+        kv_transfer_params={"do_remote_decode": True, "transfer_id": "ended"},
+    )
+    sched.add(seq)
+    batch, seqs = sched.schedule()
+    sched.postprocess(
+        list(seqs.values()),
+        ScheduledBatchOutput([seq.id], [(100,)], np.array([0]), np.array([0]), None),
+        batch=batch,
+    )
+    assert seq.prefill_completed
+
+    assert sched.preempt_running() == 1
+    assert sched.abort_waiting("server_abort: other weights are loaded") == 1
+
+    assert seq.kv_transfer_params_output is None
+    assert str(seq.id) not in producer._awaiting_send
+    assert seq.id not in producer._reqs_need_save
+
+
+def test_a_chunked_producer_cancels_a_request_the_server_ended(
+    monkeypatch, seq_factory
+):
+    producer = make_scheduler_connector(monkeypatch, True, early=False)
+    seq = seq_factory(
+        list(range(10)),
+        kv_transfer_params={
+            "chunked_transfer": True,
+            "do_remote_decode": True,
+            "transfer_id": "ended",
+        },
+    )
+    # It ran; the stop preempted it, which left it no first token.
+    seq.prefill_completed = True
+    seq.leave_reason = "server_abort: other weights are loaded"
+    assert len(seq.output_tokens) == 0
+
+    producer.request_finished(seq)
+
+    params = seq.kv_transfer_params
+    assert params["prefill_aborted"] is True and "prefill_handoff" not in params
+    assert producer.build_connector_meta().reqs_to_save[seq.id].prefill_aborted
 
 
 # --------------------------------------------- CoreManager: dispatched DP rank

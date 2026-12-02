@@ -32,10 +32,13 @@ import safetensors.torch
 import torch
 from torch import nn
 
+from atom.model_loader import loading_core, weight_iterator
 from atom.model_loader.expert_staging import ExpertStagingPool, _cpu_zeroable
 from atom.model_loader.loading_core import load_weights_into_model
 from atom.model_loader.weight_iterator import (
     _shard_tensor_names,
+    indexed_weights_iterator,
+    read_ahead,
     safetensors_weights_iterator,
 )
 from atom.model_ops.fused_moe.expert_layout import (
@@ -323,7 +326,7 @@ def shards_to_iterator(shards, materialized=None):
     for -- i.e. everything the `wants` predicate did not reject.
     """
 
-    def _iterator(path, disable_mmap, wants=None):
+    def _iterator(path, disable_mmap, wants=None, mapped=None):
         for shard in shards:
             for name, tensor in shard.items():
                 if wants is not None and not wants(name):
@@ -820,6 +823,179 @@ class RealSafetensorsIteratorTest(unittest.TestCase):
             # None means "cannot tell" -- the caller must not skip the shard on
             # the strength of a failed probe.
             self.assertIsNone(_shard_tensor_names(truncated))
+
+    def _one_shard(self, root: str) -> dict:
+        """A shard whose file order is ``a``, ``table``, ``z``."""
+        tensors = {
+            "a": torch.arange(64, dtype=torch.float32),
+            "table": torch.arange(4096, dtype=torch.float32),
+            "z": torch.arange(8192, dtype=torch.float32),
+        }
+        path = os.path.join(root, "model.safetensors")
+        safetensors.torch.save_file(tensors, path)
+        header, _ = weight_iterator._read_header(path)
+        order = sorted(header, key=lambda name: header[name]["data_offsets"][0])
+        self.assertEqual(order, ["a", "table", "z"])
+        return tensors
+
+    def test_a_mapped_tensor_between_two_read_ones_is_never_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            tensors = self._one_shard(root)
+            read, empty = [], torch.empty
+
+            def recording_empty(*size, **kwargs):
+                if kwargs.get("dtype") is torch.uint8:
+                    read.append(size[0])
+                return empty(*size, **kwargs)
+
+            with unittest.mock.patch.object(torch, "empty", recording_empty):
+                got = dict(
+                    safetensors_weights_iterator(
+                        root, True, None, lambda name: name == "table"
+                    )
+                )
+            for name, tensor in tensors.items():
+                self.assertTrue(torch.equal(got[name], tensor), name)
+            # One read a run: no buffer spans the table between `a` and `z`.
+            self.assertEqual(read, [64 * 4, 8192 * 4])
+            self.assertTrue(_mapped_file(got["table"]).endswith("model.safetensors"))
+            # Not by size: `z`, the largest, is in memory.
+            self.assertEqual(_mapped_file(got["z"]), "")
+
+    def test_without_the_predicate_nothing_is_mapped_when_mmap_is_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._one_shard(root)
+            for name, tensor in safetensors_weights_iterator(root, True):
+                self.assertEqual(_mapped_file(tensor), "", name)
+
+    def test_a_load_in_passes_reads_the_shards_names_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_shards(root)
+            with unittest.mock.patch.object(
+                weight_iterator,
+                "_shard_tensor_names",
+                wraps=weight_iterator._shard_tensor_names,
+            ) as names:
+                weights = indexed_weights_iterator(root)
+                for prefix, count in (("mtp.", 1), ("model.", 4), ("mtp.", 1)):
+                    wants = lambda n, p=prefix: n.startswith(p)
+                    got = list(weights(root, True, wants, None))
+                    self.assertEqual(len(got), count)
+            self.assertEqual(names.call_count, 2)  # each shard's, once
+            # The predicate reaches its shards too.
+            ((_, tensor),) = weights(
+                root, True, lambda n: n.startswith("mtp."), lambda n: True
+            )
+            self.assertTrue(_mapped_file(tensor).endswith(".safetensors"))
+            # Another checkpoint (a drafter's own) is read as any load reads it.
+            with tempfile.TemporaryDirectory() as other:
+                self._one_shard(other)
+                got = list(weights(other, True, lambda n: True, None))
+                self.assertEqual(len(got), 3)
+
+    def test_a_checkpoint_without_weights_has_no_iterator_for_passes(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            self.assertRaisesRegex(RuntimeError, "no weights"),
+        ):
+            indexed_weights_iterator(root)
+
+    def test_read_ahead_reads_this_ranks_files_before_it_returns(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_shards(root)
+            read: list[tuple] = []
+            real = weight_iterator._read_whole_file
+
+            def whole_file(path, block):
+                stopped = weight_iterator._prefetch_stop.is_set()
+                read.append((os.path.basename(path), stopped))
+                real(path, block)
+
+            patch = unittest.mock.patch
+            # As a load that finished in this process leaves the prefetcher.
+            weight_iterator._prefetch_stop.set()
+            with (
+                patch.object(weight_iterator, "_read_whole_file", whole_file),
+                patch.object(weight_iterator, "_node_local_rank", lambda: (1, 2)),
+            ):
+                with patch.dict(os.environ, {"ATOM_LOADER_PREFETCH": "false"}):
+                    read_ahead(root)
+                self.assertEqual(read, [])
+                with patch.dict(os.environ, {"ATOM_LOADER_PREFETCH": "true"}):
+                    read_ahead(root)
+            # Read, not given up on, by the time it returned.
+            self.assertEqual(read, [("model-00002-of-00002.safetensors", False)])
+
+    def test_the_prefetcher_leaves_a_shard_of_mapped_tensors_alone(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_shards(root)
+            started: list[list[str]] = []
+            patch = unittest.mock.patch
+            for mapped, shards in (
+                (lambda name: name.startswith("mtp."), ["model-00001-of-00002"]),
+                (None, ["model-00001-of-00002", "model-00002-of-00002"]),
+                (lambda name: False, ["model-00001-of-00002", "model-00002-of-00002"]),
+            ):
+                with (
+                    patch.object(
+                        weight_iterator,
+                        "_start_prefetch",
+                        lambda files, *a: started.append(files),
+                    ),
+                    patch.dict(os.environ, {"ATOM_LOADER_PREFETCH": "true"}),
+                ):
+                    weights = safetensors_weights_iterator(root, False, None, mapped)
+                    # The loader itself still reads every shard.
+                    self.assertEqual(len(list(weights)), 5)
+                names = [os.path.basename(f).split(".")[0] for f in started.pop()]
+                self.assertEqual(names, shards)
+
+    def test_a_parameter_of_a_group_left_as_it_is_is_no_coverage_warning(self):
+        linear = lambda: nn.Linear(2, 2, bias=False)
+        model = nn.ModuleDict({"a": linear(), "b": linear()})
+        tensors = {"a.weight": torch.ones(2, 2)}
+        said: list[str] = []
+
+        def load(kept):
+            del said[:]
+            with unittest.mock.patch.object(
+                loading_core.logger,
+                "warning",
+                lambda text, *args: said.append(text % args),
+            ):
+                load_weights_into_model(
+                    model=model,
+                    model_name_or_path="unused",
+                    hf_config=type("Cfg", (), {"num_hidden_layers": 1})(),
+                    default_weight_loader=default_weight_loader,
+                    fuse_shared_expert=lambda *a: False,
+                    is_rank0=lambda: True,
+                    weights_iterator=lambda path, disable_mmap, wants, mapped: (
+                        (name, t) for name, t in tensors.items() if wants(name)
+                    ),
+                    groups=[(lambda name: name.startswith("a."), lambda: None)],
+                    kept=kept,
+                )
+            return [line for line in said if "NOT loaded" in line]
+
+        # A group that is not loaded here keeps what it holds: not a miss.
+        self.assertEqual(load(lambda name: name.startswith("b.")), [])
+        # Without that word, the parameter nothing wrote is named.
+        (warned,) = load(None)
+        self.assertIn("b.weight", warned)
+
+
+def _mapped_file(tensor: torch.Tensor) -> str:
+    """The file whose mapping ``tensor``'s memory lies in ("": none's)."""
+    address = tensor.data_ptr()
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            lo, hi = (int(x, 16) for x in fields[0].split("-"))
+            if lo <= address < hi:
+                name = fields[5].strip() if len(fields) > 5 else ""
+                return name if name.startswith("/") else ""
+    return ""
 
 
 if __name__ == "__main__":

@@ -99,6 +99,20 @@ class _Unsettled:
     state_owed: bool = False
 
 
+def _loaded_engram_tables(atom_config) -> dict:
+    """Each Engram layer's table as the model's load left it, by layer id.
+    Through the layers the runtime model names for its forward
+    (`static_forward_context`): a plugin's shim runner has no model."""
+    tables = {}
+    for entry in atom_config.compilation_config.static_forward_context.values():
+        layer = entry[0] if isinstance(entry, tuple) else entry
+        engram = getattr(layer, "engram", None)
+        embed = None if engram is None else engram.embed
+        if embed is not None and embed.table is not None:
+            tables[engram.layer_id] = embed.table
+    return tables
+
+
 class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_name():
@@ -286,13 +300,28 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             score_planner.workspace = self.score_workspace
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
-        if not self.dummy_weights and self.config.engram_layer_ids:
-            self.engram = EngramInputPreparer.from_checkpoint(
-                local_model_dir(model_runner.config.model),
-                self.config,
-                self.max_num_batched_tokens,
-                self.device,
-            )
+        if self.binds_engram_at_build:
+            self.bind_engram()
+
+    # False for a host that builds this before its model's load (a plugin's
+    # wrapper): it calls `bind_engram` once the weights are in.
+    binds_engram_at_build = True
+
+    def bind_engram(self) -> None:
+        """Bind the Engram tables the model's load left, once (`engram` is
+        None until then, as with dummy weights)."""
+        if self.engram is not None or self.dummy_weights:
+            return
+        if not self.config.engram_layer_ids:
+            return
+        config = self.model_runner.config
+        self.engram = EngramInputPreparer.from_tables(
+            _loaded_engram_tables(config),
+            local_model_dir(config.model),
+            self.config,
+            self.max_num_batched_tokens,
+            self.device,
+        )
 
     step_planners = ()
     _decoder_replays = False
@@ -1461,6 +1490,16 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 for span, compressed in zip(step.requests, prepared.compressed_rows):
                     cache.pending.stage_history(span, compressed)
         else:
+            if (
+                self.config.engram_layer_ids
+                and not self.dummy_weights
+                and not metadata.dummy
+            ):
+                # Zeros here would be a wrong answer with no error.
+                raise RuntimeError(
+                    "the Engram tables are not bound: call bind_engram() once "
+                    "the model's weights are loaded"
+                )
             width = (
                 (self.config.engram_max_ngram_size - 1)
                 * self.config.engram_n_heads

@@ -144,6 +144,11 @@ class PPEngineCoreProc(EngineCore):
             self._generation_paused = False
             raise
 
+    def other_weights_refusal(self) -> str | None:
+        """Only the head pauses (`pause_generation`): a later stage would go
+        on forwarding while the weights are written."""
+        return "pipeline stages do not stop and go on together"
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """The head retires the batches in the pipeline before a sync's first
         update. A later stage fenced by the sync forwards nothing, so they

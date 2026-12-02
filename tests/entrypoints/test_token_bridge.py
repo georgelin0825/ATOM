@@ -18,7 +18,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 
 
 class _Seq:
@@ -293,6 +293,37 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
     # What is still running is stopped; the finished sibling already left.
     assert sorted(bridge.engine.aborted) == sorted([b.id, c.id])
     assert bridge._seq_ids == {}
+
+
+def test_a_request_the_server_ended_fails_instead_of_finishing():
+    # A weight cache daemon's `stop` or `load`: no reply cut short as whole.
+    bridge = _bridge()
+    bridge.submit(7, [1, 2], {"n": 2, "temperature": 0.5})
+    a, b = bridge.engine.added[0]
+    a.callback(_output(a, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    bridge._flush()
+    assert bridge.sink.failed == [([7], "why")] and bridge.sink.pushes == []
+    # Its sibling may not have reached the engine by then: stopped as well.
+    # The one the engine ended needs no abort.
+    assert bridge.engine.aborted == [b.id]
+    assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
+    # A stop ends the sibling too: Rust is told of the key once.
+    b.callback(_output(b, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    bridge._flush()
+    assert bridge.sink.failed == [([7], "why")] and bridge.sink.pushes == []
+    assert bridge.engine.aborted == [b.id]
+
+
+def test_a_server_ended_request_stops_its_siblings_still_running():
+    # One finished before, so the key's list no longer starts with the first
+    # sibling: it is the sequence the engine ended that needs no abort.
+    bridge = _bridge()
+    bridge.submit(7, [1, 2], {"n": 3, "temperature": 0.5})
+    a, b, c = bridge.engine.added[0]
+    a.callback(_output(a, [11], finished=True, reason="eos"))
+    b.callback(_output(b, [], finished=True, reason=SERVER_ABORT_REASON + "why"))
+    assert bridge.engine.aborted == [c.id]
+    assert bridge.sink.failed == [([7], "why")] and bridge._seq_ids == {}
 
 
 # ── tool calls the OpenAI server holds to a grammar ───────────────────────

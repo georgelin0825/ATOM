@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Values: what pickles by value, process-independent renderings and
 fingerprints, tensor content checksums, and the walk over a model's state."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
 import enum
@@ -199,11 +201,35 @@ def _json(v: Any) -> str:
 
 _CHECKSUM_CHUNK = 1 << 24
 _CHECKSUM_WEIGHTS: dict[str, torch.Tensor] = {}
+# A host tensor this large (a table in shared rows) is summed on threads.
+_HOST_THREADS_FROM = 1 << 30
+
+
+def _host_sums(flat: torch.Tensor) -> str:
+    """A large host tensor's checksum: wrapping 64-bit sums of its chunks
+    (`_CHECKSUM_CHUNK` words each), the second weighted by the chunk, a chunk
+    a thread (numpy drops the GIL). Weaker than a device tensor's: it sees
+    values that changed and data moved between chunks, not words that changed
+    places within one chunk."""
+    data = flat.numpy()
+    words = data[: data.size // 8 * 8].view(np.uint64)
+    starts = range(0, words.size, _CHECKSUM_CHUNK)
+    # The CPUs this process may run on: a daemon keeps its launch's.
+    threads = min(32, len(os.sched_getaffinity(0)))
+    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+        sums = list(
+            pool.map(lambda i: int(words[i : i + _CHECKSUM_CHUNK].sum()), starts)
+        )
+    mask = (1 << 64) - 1
+    s1 = sum(sums) + int(data[words.size * 8 :].sum(dtype=np.uint64))
+    s2 = sum((k + 1) * s for k, s in enumerate(sums))
+    return f"{data.size}:{s1 & mask:x}:{s2 & mask:x}"
 
 
 def _weighted_sums(t: torch.Tensor):
     """(bytes, s1, s2) of a tensor's raw bytes with the sums left on its
-    device, or a fixed string for meta and empty tensors."""
+    device, or a string: fixed for meta and empty tensors, the checksum of a
+    large host tensor."""
     if t.is_meta:
         return "meta"
     if t.numel() == 0:
@@ -213,6 +239,8 @@ def _weighted_sums(t: torch.Tensor):
         flat = flat.contiguous()
     flat = flat.reshape(-1).view(torch.uint8)
     n = flat.numel()
+    if not flat.is_cuda and n >= _HOST_THREADS_FROM:
+        return _host_sums(flat)
     x = flat
     for dt, size in ((torch.int64, 8), (torch.int32, 4)):
         if n % size == 0 and flat.storage_offset() % size == 0:
@@ -241,7 +269,8 @@ def _weighted_sums(t: torch.Tensor):
 
 def _checksums(tensors) -> list[str]:
     """Content checksums (two position-weighted wrapping sums over the raw
-    bytes), with one host sync per device."""
+    bytes; a large host tensor's are `_host_sums`), with one host sync per
+    device."""
     sums = [_weighted_sums(t) for t in tensors]
     out = [s if isinstance(s, str) else "" for s in sums]
     by_device: dict = {}

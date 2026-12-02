@@ -34,6 +34,7 @@ from atom.mono.lm_head.dot import KSTEP, RG, UNIT
 from atom.mono.lm_head.serves import deployment_refusal
 from atom.mono.plan.execution import THREADS
 from atom.mono.runtime.lifecycle import owned_peer_buffer
+from atom.mono.runtime.route import register
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -168,9 +169,11 @@ class MonoArgmaxVerifyHead(VerifyHead):
     every rank's vocab shard alike on every rank."""
 
     samples = ids_agree = True
+    enabled = True  # bound only where the launch serves (`route.serves`)
 
     def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead) -> None:
         self.head, self.fallback = head, fallback
+        register(self)
 
     def draws_top_p(self, rows: int) -> bool:
         return self.head.picks(rows)

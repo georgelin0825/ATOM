@@ -542,7 +542,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             )
 
             # Engram's prefetch must not hold a fork open across a capture
-            # break; picked before the Engram runtime is built below.
+            # break; picked before the Engram runtime is built (`load_weights`).
             install_vllm_engram_staging()
             # The attention break this frontend needs, applied to the class
             # before the model below is built out of it. Asked of the
@@ -796,8 +796,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
         # DeepSeek-V4.1 is bridged the same way, with one extra piece: ATOM's
         # own metadata builder owns the fixed-address staging buffers every
-        # step writes into, so it is constructed once here (it also loads the
-        # Engram tables) and reused by every forward.
+        # step writes into, so it is constructed once here and reused by every
+        # forward (it binds the Engram tables in `load_weights`, once the
+        # model has them).
         self._is_deepseek_v41 = self.model_arch in _DEEPSEEK_V41_ARCHES
         if self._is_deepseek_v41:
             from atom.plugin.vllm.deepseek_v41_bridge import (
@@ -1371,6 +1372,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             hf_config_override=draft_hf_config,
             model_name_or_path_override=draft_model_path,
         )
+        if self._is_deepseek_v41:
+            # The tables the load just left: the builder was built before it.
+            self._deepseek_v41_builder.bind_engram()
         if self.is_eagle3_draft_model:
             self.has_own_embed_tokens = any(
                 "embed_tokens" in name for name in loaded_weights_record

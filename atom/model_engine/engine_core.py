@@ -167,7 +167,8 @@ class EngineCore:
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
         self._rl_weights_inconsistent = False
-        # pause_generation .. resume_generation: nothing new is scheduled.
+        # pause_generation .. resume_generation, or a weight cache daemon's
+        # weights_stopped .. weights_in_use: nothing new is scheduled.
         self._generation_paused = False
         self.input_address = input_address
         self.output_address = output_address
@@ -544,6 +545,11 @@ class EngineCore:
     def resume_generation(self) -> None:
         self._generation_paused = False
 
+    def hold_round(self) -> None:
+        """One round of a held engine's loop, for a utility command that
+        waits meanwhile for what its runners do with other engines'."""
+        time.sleep(HELD_POLL_S)
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
@@ -591,6 +597,34 @@ class EngineCore:
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
             scheduler.preempt_running()
+
+    def other_weights_refusal(self) -> str | None:
+        """Why this engine could not go on once its weights hold other values,
+        asked before any is written and dropping nothing: a KV connector
+        exchanges KV with a node the write does not reach, or keeps it in an
+        offload tier that cannot forget it (`drop_cached_kv`)."""
+        connector = getattr(self.scheduler, "kv_connector", None)
+        if connector is not None:
+            return (
+                f"its KV connector ({type(connector).__name__}) exchanges or "
+                "keeps KV that other weights would not match"
+            )
+        return None
+
+    def abort_requests(self, reason: str, deadline: float) -> tuple[int, int]:
+        """End every request this engine has as ``reason``: (how many ran,
+        how many waited). Raises, ending none, where what runs cannot be
+        preempted (``prepare_kv_change``)."""
+        scheduler = self.scheduler
+        running = len(scheduler.running)
+        self.prepare_kv_change(weights=False, deadline=deadline)
+        ended = scheduler.abort_waiting(reason)
+        rejected = scheduler.take_rejected()
+        if rejected:
+            # A held engine runs no step to hand them out: answered from here.
+            self._release_request_resources(rejected)
+            self.output_queue.put_nowait(rejected)
+        return running, ended - running
 
     def busy_loop(self):
         shutdown = False
@@ -1228,6 +1262,12 @@ class DPEngineCoreProc(EngineCore):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+
+    def hold_round(self) -> None:
+        # A peer reads its utility command only after the state sync it is
+        # in, which waits for this rank's.
+        self._sync_dp_state(False, False, True)
+        super().hold_round()
 
     def busy_loop(self):
         shutdown = False

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from safetensors.torch import save_file
 
 from atom.config import get_hf_config
@@ -228,6 +229,69 @@ def test_engram_provider_maps_independent_shards_and_only_gathers_rows(tmp_path)
         assert _mapping_perms(table._scale) == "r--s"
         with pytest.raises(ValueError, match="owned by host"):
             reader.read(build_weight_manifest(specs)[0])
+
+
+def test_a_launch_checks_the_checkpoint_and_file_tables_outlive_their_reader(
+    tmp_path, monkeypatch
+):
+    from atom.model_loader import deepseek_v41 as launch
+
+    prefix = "layers.1.engram.embed"
+    values = (
+        torch.arange(256, dtype=torch.float32).reshape(4, 64).to(torch.float8_e4m3fn)
+    )
+    scales = torch.full((4, 2), 2.0).to(torch.float8_e8m0fnu)
+    _checkpoint(tmp_path, {prefix + ".weight": values, prefix + ".scale": scales})
+    specs = {
+        prefix + ".weight": WeightSpec(prefix + ".weight", (4, 64), "F8_E4M3"),
+        prefix + ".scale": WeightSpec(prefix + ".scale", (4, 2), "F8_E8M0"),
+    }
+    monkeypatch.setattr(launch, "checkpoint_schema", lambda config: specs)
+    config = SimpleNamespace(
+        engram_layer_ids=[1], engram_num_embeddings=[4], engram_head_dim=64
+    )
+    launch.check_checkpoint(tmp_path, config)
+    table = launch.file_tables(tmp_path, config)[1]
+    # The reader that mapped it is closed: the table still gathers.
+    actual = table.gather(np.array([3], dtype=np.int64))
+    assert torch.equal(actual[0], values.float()[3] * 2.0)
+    monkeypatch.setattr(
+        launch,
+        "checkpoint_schema",
+        lambda config: {**specs, "absent": WeightSpec("absent", (1,), "BF16")},
+    )
+    with pytest.raises(ValueError, match="Checkpoint schema mismatch"):
+        launch.check_checkpoint(tmp_path, config)
+
+
+def test_a_block_has_a_place_for_the_table_its_checkpoint_names(monkeypatch, schema):
+    # The model's own load is what takes the tables: the block of an Engram
+    # layer keeps an `EngramEmbed` under the checkpoint's name, no other does.
+    class Unallocated(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    hf = get_hf_config(str(FIXTURES))
+    assert hf.engram_layer_ids
+    with atom_without_aiter() as load:
+        model = load("atom.models.deepseek_v41.model")
+        op = load("atom.model_ops.engram.device.layer")
+        monkeypatch.setattr(model.Block, "attention_cls", Unallocated)
+        for module, name in (
+            (model, "MoE"),
+            (model, "RMSNorm"),
+            (op, "ReplicatedLinear"),
+        ):
+            monkeypatch.setattr(module, name, Unallocated)
+        for layer in range(hf.num_hidden_layers):
+            spec = SimpleNamespace(layer_id=layer)
+            with torch.device("meta"):
+                block = model.Block(hf, spec, moe_quant_config=None)
+            names = {name for name, _ in block.named_parameters()}
+            held = layer in hf.engram_layer_ids
+            assert ("engram.embed.weight" in names) == held
+            assert ("engram.embed.weight_scale" in names) == held
+            assert (f"layers.{layer}.engram.embed.weight" in schema) == held
 
 
 def test_real_engram_native_rows(schema):
