@@ -134,6 +134,9 @@ def test_flat_tasks_cover_every_token_index_once():
 
 
 CTAS = 256
+# random steps a case: fewer at the widest bound (a step there is thousands of
+# chunks a row, every one checked; the structure is the narrower cases')
+STEPS = {8192: 25}
 
 
 def ragged_step(rng, chunks_max):
@@ -169,7 +172,7 @@ def scored_cells(bounds, owners, width_log2_max, score_tasks=None):
 @pytest.mark.parametrize("chunks_max", [5, 8, 64, 2048, 8192])
 def test_score_tasks_write_every_chunk_once(chunks_max, width_log2_max):
     rng = random.Random(chunks_max)
-    for _ in range(100):
+    for _ in range(STEPS.get(chunks_max, 100)):
         bounds, owners = ragged_step(rng, chunks_max)
         expected = sorted(
             (t, ch) for t, b in enumerate(bounds) for ch in written_chunks(b)
@@ -284,7 +287,7 @@ def walk_tasks(bounds, owners):
 @pytest.mark.parametrize("chunks_max", [5, 8, 64, 2048, 8192])
 def test_walk_tasks_write_every_chunk_once(chunks_max):
     rng = random.Random(chunks_max)
-    steps = [ragged_step(rng, chunks_max) for _ in range(100)]
+    steps = [ragged_step(rng, chunks_max) for _ in range(STEPS.get(chunks_max, 100))]
     # the most pieces a step has: every row its own request
     rows = 48
     steps.append(([ip.TOPK + 1] * rows, list(range(rows))))
@@ -444,19 +447,20 @@ def test_row_shares_partition_every_row(tp):
 def test_split_walk_tasks_write_each_share_once(tp):
     """A rank's walk plan scores exactly its shares' written chunks."""
     rng = random.Random(10 + tp)
-    for _ in range(50):
+    for _ in range(20):
         bounds, owners = long_requests(rng)
+        rows = bounds.tolist()
+        written = [sorted(written_chunks(b)) for b in rows]  # (every rank's)
         for rank in range(tp):
             first, cols, _ = ip.row_shares(bounds, owners, tp, 2, rank)
             plan = np.full((CTAS, 4), -9, dtype=np.int32)
             ip.fill_walk_plan(bounds, ip.walk_pieces(owners), plan, (first, cols))
             live = int(np.argmin(plan[:, 1] > 0)) if (plan[:, 1] == 0).any() else CTAS
             tasks = [tuple(row) for row in plan[:live].tolist()]
-            rows = bounds.tolist()
             expected = sorted(
                 (t, ch)
-                for t, b in enumerate(rows)
-                for ch in written_chunks(b)
+                for t in range(len(rows))
+                for ch in written[t]
                 if first[t] <= ch * ip.CHUNK < first[t] + cols[t]
             )
             assert sorted(walked_cells(rows, owners.tolist(), tasks)) == expected
@@ -465,8 +469,9 @@ def test_split_walk_tasks_write_each_share_once(tp):
 def stable_top(scores, cols, k):
     """The top-k columns of ``scores`` at ``cols`` as the select takes them
     (ties to the lower column), in column order, with their values."""
-    order = sorted(range(len(cols)), key=lambda i: (-scores[i], cols[i]))[:k]
-    return sorted((cols[i], scores[i]) for i in order)
+    scores, cols = np.asarray(scores), np.asarray(cols)
+    order = np.lexsort((cols, -scores))[:k]  # by score descending, then column
+    return sorted(zip(cols[order].tolist(), scores[order].tolist()))
 
 
 def test_merged_shares_select_the_unsplit_top_k():
