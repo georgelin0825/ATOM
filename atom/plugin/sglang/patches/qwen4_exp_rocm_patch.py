@@ -1,4 +1,4 @@
-"""ROCm workarounds for Flash on SGLang 0.5.20.
+"""ROCm workarounds for Flash on SGLang 0.5.20 through 0.5.23.
 
 Ling's #2385 owns the Qwen4Exp MTP adapter (draft rewrite, QSA bridge,
 NextN wrapper). These patches stay in the plugin and only cover shapes
@@ -110,6 +110,31 @@ def _hip_verify_tree_greedy(original, triton_impl):
     return verify_tree_greedy_func
 
 
+def _tree_kernel_layout(eagle_utils):
+    """Return (build attr, Triton build, Triton verify) for this SGLang.
+
+    0.5.23 moved the tree kernels to ``sglang.kernels.ops.speculative.spec_tree``:
+    ``eagle_utils`` imports ``build_tree_kernel_efficient_func`` and
+    ``verify_tree_greedy_func`` by name and calls both as module globals, and the
+    Triton variants live next to them in ``spec_tree``. 0.5.20 to 0.5.22 kept
+    ``sgl_build_tree_kernel_efficient`` and the Triton variants on ``eagle_utils``.
+    """
+    if hasattr(eagle_utils, "build_tree_kernel_efficient_func"):
+        try:
+            from sglang.kernels.ops.speculative import spec_tree as source
+        except ImportError:
+            return None, None, None
+        build_attr = "build_tree_kernel_efficient_func"
+    else:
+        source = eagle_utils
+        build_attr = "sgl_build_tree_kernel_efficient"
+    return (
+        build_attr,
+        getattr(source, "sgl_build_tree_kernel_triton", None),
+        getattr(source, "verify_tree_greedy_triton", None),
+    )
+
+
 def _patch_hip_topk1_tree_kernel() -> None:
     try:
         import sglang.srt.speculative.eagle_utils as eagle_utils  # noqa: PLR0402
@@ -119,47 +144,43 @@ def _patch_hip_topk1_tree_kernel() -> None:
         return
     if getattr(eagle_utils, "_atom_hip_topk1_tree_triton", False):
         return
-    # SGLang 0.5.23 renamed sgl_build_tree_kernel_efficient ->
-    # build_tree_kernel_efficient and dropped the Triton fallbacks this
-    # divert used on 0.5.20/0.5.22. Skip cleanly when symbols are gone.
-    tree_name = (
-        "build_tree_kernel_efficient"
-        if hasattr(eagle_utils, "build_tree_kernel_efficient")
-        else "sgl_build_tree_kernel_efficient"
-    )
-    orig_tree = getattr(eagle_utils, tree_name, None)
-    triton_tree = getattr(eagle_utils, "sgl_build_tree_kernel_triton", None) or getattr(
-        eagle_utils, "build_tree_kernel_triton", None
-    )
-    if orig_tree is not None and triton_tree is not None:
+    build_attr, triton_tree, triton_verify = _tree_kernel_layout(eagle_utils)
+    original_tree = getattr(eagle_utils, build_attr, None) if build_attr else None
+    original_verify = getattr(eagle_utils, "verify_tree_greedy_func", None)
+    if original_tree is None or triton_tree is None:
+        # Leaving the HIP sgl_kernel tree build in place is the segfault this
+        # patch exists to avoid, so say so instead of silently skipping.
+        logger.warning(
+            "Qwen4Exp HIP topk=1 tree divert NOT installed (%s=%s, triton=%s): "
+            "EAGLE topk=1 may hit the HIP tree-build segfault",
+            build_attr,
+            original_tree is not None,
+            triton_tree is not None,
+        )
+    else:
         setattr(
             eagle_utils,
-            tree_name,
+            build_attr,
             _hip_topk1_tree_builder(
-                orig_tree,
+                original_tree,
                 triton_tree,
                 int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
             ),
         )
-    else:
-        logger.warning(
-            "Qwen4Exp HIP topk=1 tree divert skipped: need %s + triton fallback "
-            "(orig=%s triton=%s) on this SGLang",
-            tree_name,
-            orig_tree is not None,
-            triton_tree is not None,
-        )
-    eagle_utils._atom_hip_topk1_tree_triton = True
+        eagle_utils._atom_hip_topk1_tree_triton = True
     if not getattr(eagle_utils, "_atom_hip_verify_tree_triton", False):
-        triton_verify = getattr(eagle_utils, "verify_tree_greedy_triton", None)
-        if triton_verify is not None and hasattr(
-            eagle_utils, "verify_tree_greedy_func"
-        ):
-            eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
-                eagle_utils.verify_tree_greedy_func,
-                triton_verify,
+        if original_verify is None or triton_verify is None:
+            logger.warning(
+                "Qwen4Exp HIP greedy-verify divert NOT installed (verify=%s, "
+                "triton=%s): EAGLE topk=1 may hit the HIP verify segfault",
+                original_verify is not None,
+                triton_verify is not None,
             )
-        eagle_utils._atom_hip_verify_tree_triton = True
+        else:
+            eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
+                original_verify, triton_verify
+            )
+            eagle_utils._atom_hip_verify_tree_triton = True
 
 
 def bf16_config_avoiding_gfx950_hipblaslt(config, *, qwen4: bool, gfx: str):
