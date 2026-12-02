@@ -442,6 +442,59 @@ def test_idle_dp_rank_refreshes_captured_pool_metadata(device):
     torch.testing.assert_close(cache.backing, before, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "dtype,dpa,capture",
+    [
+        ("fp8", True, False),
+        ("fp8", False, True),
+        ("fp4", True, True),
+    ],
+)
+def test_native_prefill_attention_capture_policy(monkeypatch, dtype, dpa, capture):
+    import json
+    from pathlib import Path
+
+    from atom.model_ops.attentions.backends import CommonAttentionBuilder
+    from atom.model_ops.attentions.deepseek_v41 import backend
+    from atom.models.deepseek_v41.config import normalize_hf_config
+
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    runner = SimpleNamespace(
+        block_size=256,
+        enforce_eager=False,
+        warmup_max_tokens=lambda: 16,
+        forward_vars=metadata_buffers(2, 16, 8, "cpu"),
+        config=SimpleNamespace(
+            hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+            speculative_config=None,
+            plugin_config=None,
+            disagg_is_decode=False,
+            enable_dp_attention=dpa,
+            kv_cache_dtype=dtype,
+            index_cache_dtype="fp8",
+            index_cache_layout="fp8",
+            enable_tbo=False,
+            load_dummy=True,
+            gpu_memory_utilization=0.75,
+        ),
+    )
+
+    def initialize_base(self, model_runner):
+        self.model_runner, self.device = model_runner, "cpu"
+        self.max_bs, self.max_num_batched_tokens, self.block_table_cols = 2, 16, 8
+
+    monkeypatch.setattr(CommonAttentionBuilder, "__init__", initialize_base)
+    monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "16")
+    monkeypatch.setattr(
+        backend, "configured_a8w4_attention", lambda cfg, _: cfg.kv_cache_dtype == "fp4"
+    )
+    builder = DeepseekV41MetadataBuilder(runner)
+    assert builder._prefill_attention_graph is capture
+    assert builder._prefill_attention_conditional is (dpa and capture)
+    assert builder._prefill_window_fusion
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_zero_floor_resume_publishes_cached_boundaries(device):
     if device == "cuda" and not torch.cuda.is_available():
@@ -457,8 +510,8 @@ def test_zero_floor_resume_publishes_cached_boundaries(device):
     cache.publish_replay_layout(step, 4)
     # A resume from position zero still needs the commit boundary: keeping
     # the five-row shared zero buffer would overwrite already-cached rows.
-    assert step.swa_replay_start.tolist() == [0, 0]
-    assert step.swa_cached_until.tolist() == [16, 0]
+    assert step.swa_replay_start.tolist() == [0, 0, 0, 0]
+    assert step.swa_cached_until.tolist() == [16, 0, 0, 0]
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp4", "fp8"])

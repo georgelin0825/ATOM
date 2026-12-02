@@ -232,7 +232,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             and not model_runner.config.enable_tbo
             and not self._decoder_replays
             and (
-                self.geometry.kv_dtype == "fp8"
+                # FP8 DPA keeps the fused window producer at the live request
+                # width. Capturing it at a fixed width regressed serving TTFT.
+                (
+                    self.geometry.kv_dtype == "fp8"
+                    and not model_runner.config.enable_dp_attention
+                )
                 or configured_a8w4_attention(model_runner.config, self.device)
             )
         )

@@ -586,9 +586,14 @@ class PagedAttentionCache:
         elif not step.decode and (
             step.request_floors.any() or step.request_cached_until.any()
         ):
+            # The fused window producer indexes by the padded query row.
+            # Only live requests have host boundaries, including on resume.
+            count = len(step.request_floors)
+            bounds = np.zeros((2, running_bs), dtype=np.int32)
+            bounds[0, :count] = step.request_floors
+            bounds[1, :count] = step.request_cached_until
             step.swa_replay_start, step.swa_cached_until = upload_numpy(
-                np.stack((step.request_floors, step.request_cached_until)),
-                step.positions.device,
+                bounds, step.positions.device
             )
 
     def _replay_start_zeros(self, running_bs):
