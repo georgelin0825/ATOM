@@ -114,18 +114,20 @@ jobs:
           # lmcache-*). Release and GPU benchmark versions are resolved separately.
           # The unit tests' own dependencies are pyproject.toml's `test` extra.
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+cpu.ci pip3 install -e '.[tracing,grpc,test]'
+      - name: Resolve shipped SGLang metadata for the CPU pin audit
+        run: python3 .github/scripts/resolve_sglang_metadata.py
       - name: Fetch supported SGLang source for the CPU pin audit
         timeout-minutes: 2
         run: |
           curl --fail --location --retry 2 --retry-delay 2 \
             --connect-timeout 10 --max-time 30 \
-            --output "$RUNNER_TEMP/sglang-eagle-utils-v0.5.22.py" \
-            https://raw.githubusercontent.com/sgl-project/sglang/release/v0.5.22/python/sglang/srt/speculative/eagle_utils.py
+            --output "$RUNNER_TEMP/sglang-eagle-utils.py" \
+            "https://raw.githubusercontent.com/sgl-project/sglang/${SGLANG_REF}/python/sglang/srt/speculative/eagle_utils.py"
       - name: Run unit tests
         env:
           UNIT_TEST_REPORT: unit-report-${{ matrix.part }}.xml
           UNIT_TEST_SHARD: ${{ matrix.shard }}
-          ATOM_TEST_SGLANG_EAGLE_SOURCE: ${{ runner.temp }}/sglang-eagle-utils-v0.5.22.py
+          ATOM_TEST_SGLANG_EAGLE_SOURCE: ${{ runner.temp }}/sglang-eagle-utils.py
         run: bash .github/scripts/run_unit_tests.sh
       - name: Upload JUnit report
         if: ${{ !cancelled() }}
