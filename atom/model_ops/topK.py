@@ -342,6 +342,7 @@ def rocm_aiter_topk_softmax_impl(
             fused_shared_experts_for_kernel,
             num_valid_rows,
             renormalize=renormalize,
+            flush_subnormals=get_gfx_runtime() == "gfx942",
         )
     else:
         topk_softmax(

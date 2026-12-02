@@ -130,6 +130,7 @@ def test_gfx942_smallm_dispatch_preserves_shared_storage_and_valid_rows(
     def triton_call(*args, **kwargs):
         calls.append(("triton", args))
         assert kwargs["renormalize"] == case.get("renormalize", True)
+        assert kwargs["flush_subnormals"] is (case.get("arch", "gfx942") == "gfx942")
 
     def aiter_call(*args):
         calls.append(("aiter", args))
@@ -153,3 +154,27 @@ def test_gfx942_smallm_dispatch_preserves_shared_storage_and_valid_rows(
     assert args[-1] is valid_rows
     assert any(value is logits for value in args)
     assert result[0] is weights and result[1] is ids
+
+
+def test_direct_launcher_flush_subnormals_defaults_off(topK, monkeypatch):
+    import importlib
+
+    import torch
+
+    kernel = importlib.import_module("atom.model_ops.triton_topk_softmax")
+    launches = []
+
+    class RecordedKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(kwargs["FLUSH_SUBNORMALS"])
+
+            return launch
+
+    monkeypatch.setattr(kernel, "_topk_softmax_kernel", RecordedKernel())
+    logits = torch.empty((1, 513), dtype=torch.bfloat16)
+    weights = torch.empty((1, 11))
+    ids = torch.empty((1, 10), dtype=torch.int32)
+    kernel.triton_topk_softmax(weights, ids, logits, 1)
+    kernel.triton_topk_softmax(weights, ids, logits, 1, flush_subnormals=True)
+    assert launches == [False, True]

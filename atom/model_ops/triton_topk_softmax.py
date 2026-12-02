@@ -14,6 +14,12 @@ from triton.language.extra.hip import libdevice
 
 
 @triton.jit
+def _flush_positive_subnormal(value):
+    # Integer classification also works when FP comparisons flush their inputs.
+    return tl.where(value.to(tl.uint32, bitcast=True) < 0x00800000, 0.0, value)
+
+
+@triton.jit
 def _topk_softmax_kernel(
     logits_ptr,
     w_ptr,
@@ -28,6 +34,7 @@ def _topk_softmax_kernel(
     NSH: tl.constexpr,
     HAS_NUM_VALID_ROWS: tl.constexpr,
     RENORMALIZE: tl.constexpr,
+    FLUSH_SUBNORMALS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, E)
@@ -71,12 +78,17 @@ def _topk_softmax_kernel(
         pad = row >= tl.load(num_valid_rows_ptr)
         wv = tl.where(pad, 0.0, wv)
         iv = tl.where(pad, -1, iv)
+    if FLUSH_SUBNORMALS:
+        wv = _flush_positive_subnormal(wv)
     tl.store(w_ptr + row * stride_w + kk, wv, mask=kk < K)
     tl.store(ids_ptr + row * stride_i + kk, iv, mask=kk < K)
     if NSH > 0:
         sh = tl.arange(0, NSH)
         lg = tl.load(logits_ptr + row * stride_l + E + sh).to(tl.float32)
-        tl.store(w_ptr + row * stride_w + K + sh, 1.0 / (1.0 + libdevice.exp(-lg)))
+        score = 1.0 / (1.0 + libdevice.exp(-lg))
+        if FLUSH_SUBNORMALS:
+            score = _flush_positive_subnormal(score)
+        tl.store(w_ptr + row * stride_w + K + sh, score)
 
 
 def triton_topk_softmax(
@@ -87,6 +99,7 @@ def triton_topk_softmax(
     num_valid_rows: torch.Tensor | None = None,
     *,
     renormalize: bool = True,
+    flush_subnormals: bool = False,
 ) -> None:
     """`topk_softmax(topk_weights, topk_ids, _, gating_output, True,
     num_shared_experts, "sigmoid", num_valid_rows)` as in AITER, with
@@ -117,6 +130,7 @@ def triton_topk_softmax(
         NSH=num_shared_experts,
         HAS_NUM_VALID_ROWS=num_valid_rows is not None,
         RENORMALIZE=renormalize,
+        FLUSH_SUBNORMALS=flush_subnormals,
         num_warps=1,
         # The weights match AITER bit for bit only without FMA contraction.
         enable_fp_fusion=False,
