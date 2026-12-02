@@ -419,16 +419,19 @@ dependency graph that a single stream serializes.
 | **ATOM_TOKEN_GRAPH_DP_MAX_TOKENS** | int | 512 | Under DP attention with a drafter, the largest decode token bucket recorded as a TR_HYBRID token graph; larger `bs × q` buckets are skipped at capture and left out of the graph memory estimate. Such buckets never run under DP, and recording them only grows the graph pool. The same skip on every DP rank keeps their capture loops in step. |
 | **ATOM_DECODER_GRAPH_SIZES** | str | "1,2,3,4,5,6,7,8,12,16" | The `running_bs` at which DeepSeek-V4.1's decoder (layers 20..39) on a bounded-replay prefill's tail is recorded as a request graph (`models/deepseek_v41/decoder_graph.py`), comma-separated. The tail is laid out for the step's `running_bs` requests, a window each, at one set of addresses per `running_bs`, so a recording replays the whole decoder in one launch; any other `running_bs` runs the same layout eagerly, and empty records nothing. Not on an FP8 index plane. Under DP attention each size also records the tail of padding a rank finishing no prompt runs beside its peers. On a 16k-token prefill step the decoder in one graph cuts the step's CPU time from 84 to about 45 ms; the six sizes 1,2,3,4,8,16 add about 0.33 GB to the graph pool on V4.1 TP4. `running_bs` is always a cudagraph capture size (`ForwardMode.decide` rounds up the ladder), so the default follows the usual ladder up to 16; 5, 6, 7 and 12 were added because without them steps of 5-7 and 9-12 requests ran the decoder eagerly (on V4.1 EP4 + DP attention the graph pool stayed at 8.71 GB per GPU). |
 
-Native DeepSeek-V4.1 prefill token graphs automatically capture a fused
-SWA history snapshot, RoPE/quantization and SWA data/scale commit, followed by
-MLA, for FP8 KV and eligible direct A8W4 FP4 attention. Request-dependent CSR
-publication stays eager. This requires an enabled token bucket, no plugin or
-TBO, and decoder SWA bounded replay disabled. Under DP attention, a live
-callback replays the captured producer and MLA for a prefilling rank, uses the
-existing live path for a decoding peer, and skips both for an idle peer.
-Eligible DP prefill outside a captured bucket, including `--enforce-eager`,
-also uses the fused producer without recording or replaying attention graphs.
-Bounded-query rows and BF16/fallback attention retain their existing paths.
+Native DeepSeek-V4.1 prefill token graphs capture the fused SWA window producer
+(history snapshot, RoPE/quantization and ring commit) and MLA for FP8 KV with
+DP attention disabled and for eligible direct A8W4 FP4 attention. Capture
+requires an enabled token bucket, native execution with TBO disabled, and
+decoder SWA bounded replay disabled. Request-dependent CSR publication stays eager.
+
+With FP8 KV and DP attention, each active prefill runs the fused window producer
+and MLA eagerly at the current step's request capacity. Other regions of the
+prefill token graph can still replay. With eligible A8W4 FP4 and DP attention,
+a prefilling rank replays the captured producer and MLA, a decoding peer uses
+the live path, and an idle peer skips both kernels. Eligible eager DP prefill
+(including `--enforce-eager`) also uses the fused producer.
+
 Each captured bucket uses fixed request capacity
 `min(max_num_seqs, bucket_tokens)`, with empty padded ranges and the final query
 prefix width published in its first upload. Replay floors and cached boundaries
