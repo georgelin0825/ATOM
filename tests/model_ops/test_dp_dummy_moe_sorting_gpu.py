@@ -41,7 +41,7 @@ def test_zero_expert_rows_sort_and_replay(monkeypatch, rows, router, shared):
     monkeypatch.setattr(
         topK,
         "triton_topk_softmax_rows",
-        lambda *args: rows if router == "triton" else None,
+        lambda *args, **kwargs: rows if router == "triton" else None,
     )
     # The shared ID is prefilled once, as it is for LEGACY_AITER. Reassignment
     # must not turn a replay's invalid routed rows back into shared work.
