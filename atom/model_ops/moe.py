@@ -4566,6 +4566,12 @@ class FusedMoE(torch.nn.Module):
         self.w2_input_scale = None
 
         # Batch row-local formats; per-tensor and gathered formats stay expertwise.
+        # Gate and up own independent block scales, including sub-block halves.
+        # Flattening such halves together would cross their scale boundaries.
+        source_halves_are_batchable = (
+            source_quant_type != QuantType.per_1x128
+            or (old_w13_data.shape[1] // 2) % 128 == 0
+        )
         row_local_target = online_quant_type in (
             QuantType.per_Token,
             QuantType.per_1x32,
@@ -4578,6 +4584,7 @@ class FusedMoE(torch.nn.Module):
         if (
             not source_is_nvfp4
             and row_local_target
+            and source_halves_are_batchable
             and target_rows_are_batchable
             and not need_gather_w2
         ):

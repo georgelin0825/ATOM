@@ -292,3 +292,182 @@ def test_streaming_source_keeps_checkpoint_shape_until_target_creation(
     assert not layer.w13_weight.is_meta and not layer.w2_weight.is_meta
     assert layer.w13_weight.shape == (2, 256, 256)
     assert layer.w2_weight.shape == (2, 256, 128)
+
+
+@pytest.mark.parametrize("logical", [32, 64, 128])
+@pytest.mark.parametrize("target_kind", ["ptpc", "mxfp8", "mxfp4"])
+def test_streamed_block_fp8_online_quant_matches_per_expert(
+    moe_module, monkeypatch, logical, target_kind
+):
+    """Exercise the real conversion with CPU kernel and store oracles.
+
+    The block dequant oracle uses the device kernel's flat scale addressing.
+    Row-local quantizers, target allocation and per-expert stores are stand-ins.
+    This verifies values, scales and placement, not GPU rounding or a kernel.
+    """
+    moe = moe_module
+    cls = moe.FusedMoE.__mro__[1]
+    experts, hidden, physical = 4, 256, 128
+    target_type = (
+        moe.QuantType.per_Token if target_kind == "ptpc" else moe.QuantType.per_1x32
+    )
+    target_dtype = moe.dtypes.fp4x2 if target_kind == "mxfp4" else moe.dtypes.fp8
+    target = moe.LayerQuantConfig(quant_type=target_type, quant_dtype=target_dtype)
+    source = moe.LayerQuantConfig(
+        quant_type=moe.QuantType.per_1x128, quant_dtype=torch.float8_e4m3fn
+    )
+
+    def weights(shape):
+        return (
+            ((torch.arange(torch.tensor(shape).prod().item()).reshape(shape) % 7) - 3)
+            .float()
+            .to(torch.float8_e4m3fn)
+        )
+
+    w13 = weights((experts, 2 * logical, hidden))
+    w2 = weights((experts, hidden, logical))
+    scale13 = 2.0 ** torch.arange(experts * 4).reshape(experts, 2, 2).float()
+    scale2 = 2.0 ** torch.arange(experts * 2).reshape(experts, 2, 1).float()
+
+    def dequant(weight, scale, quant_type, _dtype):
+        assert quant_type == moe.QuantType.per_1x128
+        rows, cols = weight.shape
+        scale_index = (torch.arange(rows) // 128)[:, None] * ((cols + 127) // 128)
+        scale_index = scale_index + (torch.arange(cols) // 128)[None, :]
+        return weight.float() * scale.flatten()[scale_index]
+
+    # Keep the actual batched helper's shape/reshape logic in this test.
+    monkeypatch.setitem(
+        moe.dequant_moe_weight_online.__globals__, "dequant_weight_online", dequant
+    )
+    monkeypatch.setattr(moe, "dequant_weight_online", dequant)
+
+    def quant(weight, **_kwargs):
+        rows, cols = weight.shape
+        limit = 6.0 if target_kind == "mxfp4" else torch.finfo(moe.dtypes.fp8).max
+        if target_kind == "ptpc":
+            scale = weight.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / limit
+            return (weight / scale).to(moe.dtypes.fp8), scale
+        blocks = weight.reshape(rows, cols // 32, 32)
+        scale = 2.0 ** torch.ceil(
+            torch.log2(blocks.abs().amax(dim=2).clamp_min(1e-8) / limit)
+        )
+        normalized = (blocks / scale[..., None]).reshape(rows, cols)
+        if target_kind == "mxfp8":
+            return normalized.to(moe.dtypes.fp8), scale
+        levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+        code = (
+            (normalized.abs()[..., None] - levels)
+            .abs()
+            .argmin(dim=-1)
+            .to(torch.uint8)
+        )
+        code |= (normalized < 0).to(torch.uint8) << 3
+        return code[:, ::2] | (code[:, 1::2] << 4), scale
+
+    monkeypatch.setattr(moe, "quant_weight_online", quant)
+
+    class Target:
+        def create_weights(self, layer, **_kwargs):
+            packed = 2 if target_kind == "mxfp4" else 1
+            dtype = torch.uint8 if packed == 2 else moe.dtypes.fp8
+            layer.w13_weight = torch.nn.Parameter(
+                torch.zeros(experts, 2 * physical, hidden // packed).to(dtype),
+                requires_grad=False,
+            )
+            layer.w2_weight = torch.nn.Parameter(
+                torch.zeros(experts, hidden, physical // packed).to(dtype),
+                requires_grad=False,
+            )
+            shapes = (
+                ((experts, 2 * physical), (experts, hidden))
+                if target_kind == "ptpc"
+                else (
+                    (experts, 2 * physical, hidden // 32),
+                    (experts, hidden, physical // 32),
+                )
+            )
+            layer.w13_weight_scale = torch.nn.Parameter(
+                torch.zeros(shapes[0]), requires_grad=False
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                torch.zeros(shapes[1]), requires_grad=False
+            )
+
+    monkeypatch.setattr(moe, "Fp8MoEMethod", lambda *_a, **_k: Target())
+    monkeypatch.setattr(moe, "_make_mxfp4_moe_method", lambda *_a, **_k: Target())
+
+    def unexpected_gather():
+        raise AssertionError("Streaming conversion must remain collective-free")
+
+    monkeypatch.setattr(moe, "get_tp_group", unexpected_gather)
+
+    def copy_part(expert_data, loaded_weight, shard_id, **_kwargs):
+        if expert_data.dim() == 1:
+            loaded_weight = loaded_weight.reshape(-1)
+        start = expert_data.shape[0] // 2 if shard_id == "w3" else 0
+        destination = expert_data[start : start + loaded_weight.shape[0]]
+        if expert_data.dim() == 2:
+            destination = destination[:, : loaded_weight.shape[1]]
+        destination.copy_(loaded_weight)
+
+    layer = SimpleNamespace(
+        online_quant=True,
+        quant_config=SimpleNamespace(get_layer_quant_config=lambda *_a, **_k: target),
+        layer_name="model.layers.0.ffn.experts",
+        layer_quant_config=source,
+        source_is_nvfp4=False,
+        params_dtype=torch.float8_e4m3fn,
+        quant_method=SimpleNamespace(need_normalize_e4m3fn_to_e4m3fnuz=False),
+        moe_config=SimpleNamespace(),
+        moe_quant_params={"params_dtype": torch.float8_e4m3fn},
+        _stream_online_quant=True,
+        local_num_experts=experts,
+        intermediate_size_per_partition=logical,
+        hidden_size=hidden,
+        use_ep=False,
+        tp_size=8,
+        tp_rank=0,
+        w13_weight=torch.nn.Parameter(w13, requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2, requires_grad=False),
+        w13_weight_scale=torch.nn.Parameter(scale13, requires_grad=False),
+        w2_weight_scale=torch.nn.Parameter(scale2, requires_grad=False),
+        _copy_quant_storage=cls._copy_quant_storage,
+        _load_model_weight_or_group_weight_scale=copy_part,
+        _load_quant_weight_scale=copy_part,
+    )
+    batched = []
+
+    def batch(**kwargs):
+        batched.append(True)
+        cls._online_quant_row_local_batched(layer, **kwargs)
+
+    layer._online_quant_row_local_batched = batch
+    cls._online_quant(layer)
+
+    expected = [
+        torch.zeros_like(getattr(layer, name))
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    ]
+    for expert in range(experts):
+        # Independent checkpoint interpretation: gate and up each own a scale
+        # row even when their 64 rows together fill one 128-row weight block.
+        for half, shard in enumerate(("w1", "w3")):
+            values = w13[expert, half * logical : (half + 1) * logical].float()
+            values = values * scale13[expert, half].repeat_interleave(128)[None, :]
+            q, s = quant(values)
+            copy_part(expected[0][expert], q, shard)
+            copy_part(expected[2][expert], s, shard)
+        values = w2[expert].float() * scale2[expert].repeat_interleave(128, dim=0)
+        q, s = quant(values)
+        copy_part(expected[1][expert], q, "w2")
+        copy_part(expected[3][expert], s, "w2")
+
+    for name, reference in zip(
+        ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"), expected
+    ):
+        assert torch.equal(
+            getattr(layer, name).view(torch.uint8), reference.view(torch.uint8)
+        ), name
+    assert bool(batched) is (logical % 128 == 0)
+    assert layer.layer_quant_config is target and not layer._stream_online_quant
