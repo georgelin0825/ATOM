@@ -64,15 +64,16 @@ def indexer_cp_min_batch() -> int:
     which one function and one process-wide config guarantee.
     """
     config = get_current_atom_config()
-    if index_cache_shards(config) > 1:
+    if index_cache_splits(config) > 1:
         # The TP path scores a head over every block, and a rank holding 1/P
         # of the index cache has only its own: every decode batch takes CP.
         if envs.ATOM_M3_INDEXER_CP_MIN_BATCH not in (None, 1):
             raise ValueError(
                 "ATOM_M3_INDEXER_CP_MIN_BATCH="
                 f"{envs.ATOM_M3_INDEXER_CP_MIN_BATCH} sends small decode batches "
-                "down the TP scorer, which reads the whole index cache this rank "
-                "no longer holds; leave it unset or 1"
+                "down the TP scorer, which reads the whole index cache a rank "
+                "no longer holds under ATOM_M3_INDEX_CACHE_SPLIT; leave it unset "
+                "or 1"
             )
         return 1
     if envs.ATOM_M3_INDEXER_CP_MIN_BATCH is not None:
@@ -81,40 +82,55 @@ def indexer_cp_min_batch() -> int:
     return _FP4_MIN_BATCH if index_dtype in ("fp4", "nvfp4") else 1
 
 
-def index_cache_shards(config) -> int:
+def index_cache_splits(config) -> int:
     """How many ways the indexer key cache is split across the TP ranks.
 
-    Under indexer CP a decode scores block ``b`` (its position in the sequence)
-    on rank ``b % P`` only, so a rank never reads another rank's index keys and
-    keeps only its own: page ``p`` lives on rank ``p % P`` at row ``p // P``,
-    and ``BlockManager`` hands the block for position ``b`` a page with
-    ``p % P == b % P``. 1 (every rank holds the whole cache) without CP.
+    Opt-in (``ATOM_M3_INDEX_CACHE_SPLIT=1``) on top of indexer CP. Under CP a
+    decode scores block ``b`` (its position in the sequence) on rank ``b % P``
+    only, so a split rank keeps only its own index keys: page ``p`` lives on
+    rank ``p % P`` at row ``p // P``, and ``BlockManager`` hands the block for
+    position ``b`` a page with ``p % P == b % P``. 1 (every rank holds the
+    whole cache) without the flag.
+
+    A split rank cannot run the prefill indexer, which scores its head over
+    every block, so the flag is for a Mooncake P/D decode only; anything else
+    refuses at startup rather than failing on its first prefill.
 
     Takes the config rather than reading the current one: the scheduler, which
     has to agree with the workers, asks before any current config is set.
     """
+    if not envs.ATOM_M3_INDEX_CACHE_SPLIT:
+        return 1
     if is_plugin_mode():
-        return 1
+        raise NotImplementedError(
+            "ATOM_M3_INDEX_CACHE_SPLIT is ATOM-native only; the plugin bridges "
+            "keep the whole index cache on every rank"
+        )
     if not getattr(config.dcp_config, "indexer_dcp_only", False):
-        return 1
+        raise ValueError(
+            "ATOM_M3_INDEX_CACHE_SPLIT splits the index cache along indexer CP's "
+            "blocks and needs ATOM_M3_INDEXER_CP=1 in effect (it is off, or was "
+            "turned off for this deployment; see the dcp_config.indexer_dcp_only "
+            "line in the log)"
+        )
     if config.kv_cache_block_size != 128:
         raise ValueError(
-            "a sharded MiniMax-M3 index cache is one 128-token sparse block a "
+            "a split MiniMax-M3 index cache is one 128-token sparse block a "
             f"KV block; got --block-size {config.kv_cache_block_size}"
         )
     kvt = getattr(config, "kv_transfer_config", None) or {}
-    if kvt and not (
+    if not (
         kvt.get("kv_connector") == "mooncake" and kvt.get("kv_role") == "kv_consumer"
     ):
-        # The Mooncake P/D consumer is the one connector that receives a
-        # sharded index cache (each rank its own pages, `KVTransferRegion.
-        # unit_shard`); a producer, an offload tier or another connector would
-        # address it by the whole cache's page.
+        # The Mooncake P/D consumer is the one deployment that never prefills
+        # here and the one connector that receives a split index cache (each
+        # rank its own pages, `KVTransferRegion.unit_split`); a producer, an
+        # offload tier or another connector would address it by the whole
+        # cache's page.
         raise NotImplementedError(
-            "ATOM_M3_INDEXER_CP shards the index cache across TP ranks, which "
-            "only a Mooncake P/D decode (kv_connector=mooncake, "
-            f"kv_role=kv_consumer) supports; got {kvt.get('kv_connector')!r} "
-            f"as {kvt.get('kv_role')!r}"
+            "ATOM_M3_INDEX_CACHE_SPLIT only serves a Mooncake P/D decode "
+            "(kv_connector=mooncake, kv_role=kv_consumer): a split rank cannot "
+            f"prefill; got {kvt.get('kv_connector')!r} as {kvt.get('kv_role')!r}"
         )
     return config.tensor_parallel_size
 

@@ -19,7 +19,7 @@ import os
 
 import torch
 
-from atom.distributed.indexer_cp import index_cache_shards, indexer_cp_enabled
+from atom.distributed.indexer_cp import index_cache_splits, indexer_cp_enabled
 from atom.models.minimax_m3.mono.check import (
     forward_checked,
     forward_probed,
@@ -90,10 +90,10 @@ def _config_refusal(atom_config) -> str | None:
             "DSpark confidence schedule / ragged",
         ),
         # mono writes and scores the index cache by KV slot and page; a cache
-        # ATOM_M3_INDEXER_CP shards across the ranks is addressed otherwise
+        # ATOM_M3_INDEX_CACHE_SPLIT splits across the ranks is addressed otherwise
         (
-            index_cache_shards(atom_config) == 1,
-            "index cache sharded across TP ranks (ATOM_M3_INDEXER_CP)",
+            index_cache_splits(atom_config) == 1,
+            "index cache split across TP ranks (ATOM_M3_INDEX_CACHE_SPLIT)",
         ),
     ]
     return first_refusal(checks)

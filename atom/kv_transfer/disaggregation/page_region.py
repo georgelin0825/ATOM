@@ -26,7 +26,7 @@ def page_region(
     total_bytes: int | None = None,
     head_major_runs: tuple[int, ...] | None = None,
     unit_spec: PageUnitSpec | None = None,
-    unit_shard: tuple[int, int] | None = None,
+    unit_split: tuple[int, int] | None = None,
 ) -> PageRegion:
     """The region of ``tensor``'s PAGE blocks and a byte view aliasing them.
 
@@ -58,7 +58,7 @@ def page_region(
             total_bytes=total_bytes,
             unit_bytes=unit_bytes,
             semantic_role=semantic_role,
-            unit_shard=unit_shard,
+            unit_split=unit_split,
         ),
         view=byte_view.view(-1, 1, unit_bytes),
         head_major_runs=head_major_runs,

@@ -23,7 +23,10 @@ from atom.model_ops.base_attention import (
     run_pa_decode,
     run_pa_fwd_asm,
 )
-from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
+from atom.model_ops.minimax_m3.geometry import (
+    SPARSE_BLOCK_SIZE,
+    split_index_slots,
+)
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
@@ -1339,19 +1342,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.indexer_cp_rank = get_indexer_cp_rank()
             self.indexer_cp_world = get_indexer_cp_world_size()
             self.indexer_cp_min_batch = indexer_cp_min_batch()
-        # How many ways the index cache is split (`index_cache_shards`): this
+        # How many ways the index cache is split (`index_cache_splits`): this
         # rank holds pages `p % P == indexer_cp_rank`, page `p` at row `p // P`.
-        # Sharded, `indexer_cp_min_batch` is 1: no decode takes the TP scorer.
-        from atom.distributed.indexer_cp import index_cache_shards
+        # Under a split, `indexer_cp_min_batch` is 1: no decode takes the TP scorer.
+        from atom.distributed.indexer_cp import index_cache_splits
 
-        self.index_cache_shards = (
-            index_cache_shards(get_current_atom_config())
+        self.index_cache_splits = (
+            index_cache_splits(get_current_atom_config())
             if self.indexer_cp_group is not None
             else 1
         )
-        if self.index_cache_shards not in (1, self.indexer_cp_world):
+        if self.index_cache_splits not in (1, self.indexer_cp_world):
             raise ValueError(
-                f"index cache split {self.index_cache_shards} ways under an "
+                f"index cache split {self.index_cache_splits} ways under an "
                 f"indexer-CP group of {self.indexer_cp_world}"
             )
         self.num_idx_heads = (
@@ -1566,20 +1569,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return q, k, v, k_cache, v_cache, k_scale, v_scale
 
     def _index_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
-        """Where each token's index key goes in this rank's index cache.
-
-        The KV slot ``p * 128 + t`` as it is with a whole cache. Sharded
-        (`index_cache_shards`), this rank keeps page ``p`` only when
-        ``p % P == rank``, at row ``p // P``: its tokens move to that row and
-        every other token, like a pad row, is -1 and not written.
-        """
-        if self.index_cache_shards == 1:
+        """Where each token's index key goes in this rank's index cache: the
+        KV slot itself with a whole cache, else `split_index_slots`."""
+        if self.index_cache_splits == 1:
             return slot_mapping
-        shards = self.index_cache_shards
-        page = torch.div(slot_mapping, SPARSE_BLOCK_SIZE, rounding_mode="floor")
-        local = slot_mapping + (page // shards - page) * SPARSE_BLOCK_SIZE
-        owned = (slot_mapping >= 0) & (page % shards == self.indexer_cp_rank)
-        return torch.where(owned, local, -1)
+        return split_index_slots(
+            slot_mapping, self.index_cache_splits, self.indexer_cp_rank
+        )
 
     def _stash_index_q(self, index_q, num_tokens, index_q_dtype, device) -> None:
         """Keep the rotated indexer query for dispatch_backend (same-forward,
@@ -1729,14 +1725,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             minimax_m3_sparse_attn_prefill_asm,
         )
 
-        if self.index_cache_shards > 1:
+        if self.index_cache_splits > 1:
             # Prefill scores this rank's head over every block, and this rank
             # holds only its 1/P of the index keys: refuse rather than read
             # another position's keys and select silently wrong blocks.
             raise RuntimeError(
                 "MiniMax-M3 prefill on a rank holding 1/"
-                f"{self.index_cache_shards} of the index cache "
-                "(ATOM_M3_INDEXER_CP); run prefill where ATOM_M3_INDEXER_CP is unset"
+                f"{self.index_cache_splits} of the index cache "
+                "(ATOM_M3_INDEX_CACHE_SPLIT); run prefill where it is unset"
             )
         index_q = self._index_q
         sparse_metadata = self._sparse_metadata(fwd_ctx)
@@ -1988,9 +1984,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.indexer_cp_group is not None
                 and decode_md.seq_lens.shape[0] >= self.indexer_cp_min_batch
             )
-            if self.index_cache_shards > 1 and decode_md.index_block_table is None:
+            if self.index_cache_splits > 1 and decode_md.index_block_table is None:
                 raise RuntimeError(
-                    "MiniMax-M3 sharded index cache without its decode block table"
+                    "MiniMax-M3 split index cache without its decode block table"
                 )
             if cp_arm:
                 topk_idx, sparse_bt, sparse_ctx = self._cp_index_topk_decode(
@@ -2000,14 +1996,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     sparse_metadata.max_seq_len,
                     max_query_len,
                     self._index_scorer(sparse_metadata),
-                    # the persistent `block_table // shards` the builder filled
+                    # the persistent `block_table // splits` the builder filled
                     # (`make_sparse_decode_metadata`); None on a whole cache
                     score_block_table=decode_md.index_block_table,
                 )
             else:
-                if self.index_cache_shards > 1 and decode_md.seq_lens.shape[0]:
+                if self.index_cache_splits > 1 and decode_md.seq_lens.shape[0]:
                     raise RuntimeError(
-                        "MiniMax-M3 TP index decode on a sharded index cache"
+                        "MiniMax-M3 TP index decode on a split index cache"
                     )
                 if self.indexer_cp_group is not None:
                     # a batch below `indexer_cp_min_batch` scores its own head on

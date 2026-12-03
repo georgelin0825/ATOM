@@ -603,6 +603,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # Keep 1/TP of the MiniMax-M3 index K cache per rank under indexer CP (page
+    # p on rank p % TP), for a Mooncake P/D decode only: a split rank cannot
+    # prefill. Off: every rank holds the whole index cache.
+    "ATOM_M3_INDEX_CACHE_SPLIT": lambda: (
+        os.getenv("ATOM_M3_INDEX_CACHE_SPLIT", "0") == "1"
+    ),
     # Smallest decode batch (requests) that takes the indexer-CP arm; a smaller
     # one scores on the TP path. Unset: 16 for an FP4/NVFP4 index cache (the CP
     # exchange costs ~9-10us a layer, which the 1/P scoring only repays from 16

@@ -291,6 +291,13 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
+        # A split MiniMax-M3 index cache keeps block `p` on TP rank `p % P`,
+        # and indexer CP scores position `b` on rank `b % P`; the block for
+        # position `b` is therefore taken from the class `b % P` (`_fresh_block`),
+        # and admission asks each class for its share (`_classes_have_room`).
+        from atom.distributed.indexer_cp import index_cache_splits
+
+        self.index_cache_splits = index_cache_splits(config)
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
         # both or a prefix hit could be honoured by one pool and not the other.
@@ -300,13 +307,8 @@ class BlockManager:
             cache_policy=envs.ATOM_PREFIX_CACHE_POLICY,
             protected_ratio=envs.ATOM_PREFIX_CACHE_PROTECTED_RATIO,
             on_remap=self._note_index_change,
+            residue_classes=self.index_cache_splits,
         )
-        # A sharded MiniMax-M3 index cache keeps block `p` on TP rank `p % P`,
-        # and indexer CP scores position `b` on rank `b % P`; the block for
-        # position `b` is therefore taken from the class `b % P` (`_fresh_block`).
-        from atom.distributed.indexer_cp import index_cache_shards
-
-        self.index_cache_shards = index_cache_shards(config)
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -396,6 +398,13 @@ class BlockManager:
                 self.state_tier_capability.reason,
             )
         self.paged_state_checkpoints: PagedStateCheckpointCoordinator | None = None
+        if checkpoint_spec is not None and self.index_cache_splits > 1:
+            # Its units come out of the KV pool through the coordinator, whose
+            # room checks and evictions do not know the pool's residue classes.
+            raise NotImplementedError(
+                "PAGE state checkpoints with a split index cache "
+                "(ATOM_M3_INDEX_CACHE_SPLIT)"
+            )
         if checkpoint_spec is not None:
             enabled = self.enable_prefix_caching and self.num_state_slots > 0
             self.paged_state_checkpoints = PagedStateCheckpointCoordinator(
@@ -647,9 +656,11 @@ class BlockManager:
             self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
 
-    def _fresh_block(self, position: int) -> int:
+    def _fresh_block(self, position: int | None = None) -> int:
         """Take a block for content this step is about to compute, at block
-        `position` of its sequence's table.
+        `position` of its sequence's table. The position picks the block's
+        residue class under a split index cache (`index_cache_splits`), which
+        requires it; a whole cache takes any block.
 
         The raise is unreachable through `Scheduler` and the checkpoint cache
         cannot make it reachable: a READY unpinned checkpoint counts as
@@ -672,13 +683,14 @@ class BlockManager:
         starts running alongside this pass's pins and the argument has to be
         redone.
         """
-        if not self._ensure_page_units(1):
+        if self.index_cache_splits == 1:
+            position = None
+        elif position is None:
+            raise AssertionError("a split index cache places a block by position")
+        span = None if position is None else (position, position + 1)
+        if not self._ensure_page_units(1, span=span):
             raise AssertionError("No PAGE unit available for a fresh KV block")
-        if self.index_cache_shards > 1:
-            shards = self.index_cache_shards
-            block_id = self.kv.pop(position % shards, shards)
-        else:
-            block_id = self.kv.pop()
+        block_id = self.kv.pop(position)
         self.kv.allocate(block_id)
         return block_id
 
@@ -715,7 +727,9 @@ class BlockManager:
             if self.kv.block(table[i]).hash != -1
             and self.kv.block(table[i]).ref_count > 1
         )
-        if n_shared and not self._ensure_page_units(n_shared):
+        if n_shared and not self._ensure_page_units(
+            n_shared, span=(keep_blocks, len(table))
+        ):
             return False
         for i in range(keep_blocks, len(table)):
             if self.kv.block(table[i]).hash == -1:
@@ -750,18 +764,63 @@ class BlockManager:
         )
 
     def _has_page_units(
-        self, count: int, protected_checkpoint_hash: int | None = None
+        self,
+        count: int,
+        protected_checkpoint_hash: int | None = None,
+        *,
+        span: tuple[int, int] | None = None,
     ) -> bool:
+        """Whether `count` PAGE units can be had. `span` is the half-open range
+        of table positions they are for (`_classes_have_room`)."""
         if self.paged_state_checkpoints is None:
-            return self.kv.has_free(count)
+            return self.kv.has_free(count) and self._classes_have_room(count, span)
         return self.paged_state_checkpoints.has_available_units(
             count, protected_hash=protected_checkpoint_hash
         )
 
-    def _ensure_page_units(self, count: int) -> bool:
+    def _ensure_page_units(
+        self, count: int, *, span: tuple[int, int] | None = None
+    ) -> bool:
         if self.paged_state_checkpoints is None:
-            return self.kv.has_free(count)
+            return self.kv.has_free(count) and self._classes_have_room(count, span)
         return self.paged_state_checkpoints.ensure_free_units(count)
+
+    def _classes_have_room(self, count: int, span: tuple[int, int] | None) -> bool:
+        """Whether every residue class of a split index cache can give `count`
+        blocks for table positions `span` their share; True without a split.
+
+        A block at position `b` comes from class `b % P` (`_fresh_block`), and a
+        prefix hit claims a cached block that is already of its position's
+        class, so class `r` gives at most `min(count, positions of class r in
+        span)`: enough to know the allocation cannot fail, exact when the span
+        is the `count` positions themselves. Without a span every class must
+        hold `count`, the most any allocation of `count` blocks could ask of one.
+        """
+        splits = self.index_cache_splits
+        if splits == 1 or count <= 0:
+            return True
+        for residue in range(splits):
+            if span is None:
+                need = count
+            else:
+                lo, hi = span
+                # positions q in [lo, hi) with q % splits == residue
+                need = min(
+                    count,
+                    max(0, (hi - residue + splits - 1) // splits)
+                    - max(0, (lo - residue + splits - 1) // splits),
+                )
+            if self.kv.num_free_in_class(residue) < need:
+                return False
+        return True
+
+    def _admission_span(self, seq: Sequence) -> tuple[int, int]:
+        """The table positions an admission of `seq` may draw blocks for: its
+        prompt and the draft lookahead `allocate` takes right after it."""
+        return (
+            0,
+            self.num_pool_blocks(len(seq)) + self.draft_lookahead_blocks(len(seq)),
+        )
 
     def num_pool_blocks(self, seq_len: int) -> int:
         """KV pool blocks a `seq_len`-token sequence occupies on this rank.
@@ -1267,7 +1326,7 @@ class BlockManager:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)
             ) + self.draft_lookahead_blocks(len(seq))
-            if not self._has_page_units(num_new_blocks):
+            if not self._has_page_units(num_new_blocks, span=self._admission_span(seq)):
                 return -1
             if probe is not None:
                 probe.num_new_blocks = num_new_blocks
@@ -1329,7 +1388,9 @@ class BlockManager:
             protected_hash=protected_hash,
         )
         self._record_checkpoint_end(seq)
-        if not self._has_page_units(num_new_blocks, protected_hash):
+        if not self._has_page_units(
+            num_new_blocks, protected_hash, span=self._admission_span(seq)
+        ):
             return -1
         # `record_allocation` re-checks a joint against this demand instead of
         # walking the hit again.
@@ -1357,7 +1418,10 @@ class BlockManager:
         return num_cached_blocks
 
     def _fit_joint(
-        self, decision: JointBoundaryDecision, probe: AdmissionProbe
+        self,
+        decision: JointBoundaryDecision,
+        probe: AdmissionProbe,
+        span: tuple[int, int] | None = None,
     ) -> JointBoundaryDecision:
         """Drop a joint `allocate` cannot back without spending the state it pins.
 
@@ -1404,7 +1468,9 @@ class BlockManager:
         if not decision.state_from_hbm and extra == 0:
             return decision
         protected = decision.boundary_hash if decision.state_from_hbm else None
-        if self._has_page_units(num_new_blocks + extra, protected):
+        # `span`: the admission's table positions, for a split index cache's
+        # per-class room (`_classes_have_room`), as `can_allocate` asked.
+        if self._has_page_units(num_new_blocks + extra, protected, span=span):
             return decision
         reason = (
             "partial_chunk_no_room"
@@ -1599,7 +1665,7 @@ class BlockManager:
             decision = self._joint_kv_boundary(
                 seq, probe.num_cached_blocks, probe.block_hashes
             )
-            decision = self._fit_joint(decision, probe)
+            decision = self._fit_joint(decision, probe, self._admission_span(seq))
             if (
                 defer_unverified
                 and self.state_offload is not None
@@ -1722,7 +1788,7 @@ class BlockManager:
                 in_use += 1
         demand = probe.num_new_blocks + in_use
         protected = chain[lowered - 1] if lowered else None
-        if not self._has_page_units(demand, protected):
+        if not self._has_page_units(demand, protected, span=self._admission_span(seq)):
             return False
         probe.num_cached_blocks = lowered
         probe.num_new_blocks = demand
@@ -3759,7 +3825,9 @@ class BlockManager:
         reach = seq_len + max(num_new_tokens, lookahead)
         needed_blocks = (reach + ebs - 1) // ebs
         new_blocks_needed = max(0, needed_blocks - current_blocks)
-        return self._has_page_units(new_blocks_needed)
+        return self._has_page_units(
+            new_blocks_needed, span=(current_blocks, needed_blocks)
+        )
 
     def may_append(self, seq: Sequence, num_new_tokens: int = 1, lookahead: int = 0):
         """Allocate every block this step's KV writes land in.

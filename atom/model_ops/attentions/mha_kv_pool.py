@@ -340,7 +340,7 @@ class MhaKvPool:
 
         A field is layer-major and contiguous across layers, so the span is a
         plain slice. For an owner whose readers check a capacity larger than one
-        layer holds (MiniMax-M3's sharded index cache): it declares spare rows
+        layer holds (MiniMax-M3's split index cache): it declares spare rows
         past its last layer so every span stays inside the field.
         """
         rows = self._views[name]
@@ -413,7 +413,7 @@ class MhaKvPool:
         layers: Sequence[int],
         page_tokens: Sequence[int] | None = None,
         extra: Mapping[str, tuple[Sequence[int], int, torch.dtype]] | None = None,
-        field_shards: Mapping[str, tuple[int, int]] | None = None,
+        field_splits: Mapping[str, tuple[int, int]] | None = None,
     ) -> list:
         """`region_tensors` as PAGE regions, each with its head runs and spec.
 
@@ -421,12 +421,12 @@ class MhaKvPool:
         its writer views it in; `extra[field]` is `(layer per row, dim, dtype)`,
         and only its rows with a layer are published.
 
-        `field_shards[field] = (shards, rank)`: the field holds 1/shards of its
-        pages, a row being `entries / shards` whole pages (MiniMax-M3's index
-        cache under ATOM_M3_INDEXER_CP). Each row is published as the span of
-        `shards` rows from it, `entries` pages wide so its unit is the page and
-        it numbers the scheduler's blocks, tagged with the shard so a producer
-        writes block `b` only on rank `b % shards`, at page `b // shards`.
+        `field_splits[field] = (splits, rank)`: the field holds 1/splits of its
+        pages, a row being `entries / splits` whole pages (MiniMax-M3's index
+        cache under ATOM_M3_INDEX_CACHE_SPLIT). Each row is published as the span of
+        `splits` rows from it, `entries` pages wide so its unit is the page and
+        it numbers the scheduler's blocks, tagged with the split so a producer
+        writes block `b` only on rank `b % splits`, at page `b // splits`.
         """
         from atom.kv_transfer.disaggregation.page_region import page_region
         from atom.kv_transfer.disaggregation.types import PageUnitSpec
@@ -435,7 +435,7 @@ class MhaKvPool:
         per_head = cache | {f.name for f in self.scale_fields}
         pages = []
         for name, view in self._views.items():
-            shard = (field_shards or {}).get(name)
+            split = (field_splits or {}).get(name)
             published = len(view) if name in per_head else len((extra or {})[name][0])
             for row in range(published):
                 runs = None
@@ -458,9 +458,9 @@ class MhaKvPool:
                     rows, dim, dtype = (extra or {})[name]
                     layer = rows[row]
                 tensor = view[row]
-                if shard is not None:
+                if split is not None:
                     tensor = self.field_span(
-                        name, row, shard[0], torch.uint8, (view.shape[1], -1)
+                        name, row, split[0], torch.uint8, (view.shape[1], -1)
                     )
                 pages.append(
                     page_region(
@@ -468,7 +468,7 @@ class MhaKvPool:
                         semantic_role=f"{role_prefix}.{name}.layer_{row}",
                         head_major_runs=runs,
                         unit_spec=PageUnitSpec(namespace, name, layer, dim, str(dtype)),
-                        unit_shard=shard,
+                        unit_split=split,
                     )
                 )
         return pages
