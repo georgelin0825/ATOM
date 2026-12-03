@@ -304,8 +304,52 @@ class BlockPool:
                 return block_id
         return -1
 
-    def pop(self) -> int:
-        block_id = self._take_free()
+    def _take_free_in_class(self, residue: int, modulus: int) -> int:
+        """`_take_free` restricted to ids with ``id % modulus == residue``, or -1.
+
+        Same order and the same staleness test: vacant before cached before
+        protected, lowest vacant id and least-recently-freed cached first. Free
+        ids of another class are put back where they were; stale entries are
+        dropped exactly as `_take_free` drops them.
+        """
+        skipped: list[int] = []
+        try:
+            while self._vacant:
+                block_id = heappop(self._vacant)
+                if block_id not in self._free or self.blocks[block_id].hash != -1:
+                    continue
+                if block_id % modulus == residue:
+                    self._free.discard(block_id)
+                    return block_id
+                skipped.append(block_id)
+        finally:
+            for block_id in skipped:
+                heappush(self._vacant, block_id)
+        for container in (self._cached, self._protected):
+            stale: list[int] = []
+            found = -1
+            for block_id in container:
+                if block_id not in self._free or self.blocks[block_id].hash == -1:
+                    stale.append(block_id)
+                elif block_id % modulus == residue:
+                    found = block_id
+                    break
+            for block_id in stale:
+                del container[block_id]
+            if found >= 0:
+                del container[found]
+                self._free.discard(found)
+                return found
+        return -1
+
+    def pop(self, residue: int | None = None, modulus: int = 1) -> int:
+        """Take a free block; with ``modulus > 1``, one whose id is ``residue``
+        mod ``modulus`` (a sharded index cache keeps a block on rank ``id % P``,
+        and the block for position ``b`` must live on rank ``b % P``)."""
+        if modulus > 1:
+            block_id = self._take_free_in_class(residue, modulus)
+        else:
+            block_id = self._take_free()
         if block_id < 0:
             raise AssertionError("No free blocks available")
         return block_id

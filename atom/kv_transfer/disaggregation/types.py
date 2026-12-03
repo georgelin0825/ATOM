@@ -243,8 +243,19 @@ class KVTransferRegion:
     # and list positions are process-local implementation details; a named role
     # makes equal-sized planes distinguishable across code versions.
     semantic_role: str | None = None
+    # `(shards, rank)`: this rank holds unit `i` only when `i % shards == rank`,
+    # at `base_addr + (i // shards) * unit_bytes` (MiniMax-M3's index cache
+    # under ATOM_M3_INDEXER_CP). A producer writes only those units there.
+    unit_shard: tuple[int, int] | None = None
 
     def unit_addr(self, index: int) -> int:
+        if self.unit_shard is not None:
+            shards, rank = self.unit_shard
+            if index % shards != rank:
+                raise ValueError(
+                    f"unit {index} is not held by shard {rank} of {shards}"
+                )
+            return self.base_addr + (index // shards) * self.unit_bytes
         if self.reverse_indexed:
             return self.base_addr + self.total_bytes - (index + 1) * self.unit_bytes
         return self.base_addr + index * self.unit_bytes

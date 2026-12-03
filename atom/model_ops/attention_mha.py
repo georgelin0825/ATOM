@@ -1339,6 +1339,21 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.indexer_cp_rank = get_indexer_cp_rank()
             self.indexer_cp_world = get_indexer_cp_world_size()
             self.indexer_cp_min_batch = indexer_cp_min_batch()
+        # How many ways the index cache is split (`index_cache_shards`): this
+        # rank holds pages `p % P == indexer_cp_rank`, page `p` at row `p // P`.
+        # Sharded, `indexer_cp_min_batch` is 1: no decode takes the TP scorer.
+        from atom.distributed.indexer_cp import index_cache_shards
+
+        self.index_cache_shards = (
+            index_cache_shards(get_current_atom_config())
+            if self.indexer_cp_group is not None
+            else 1
+        )
+        if self.index_cache_shards not in (1, self.indexer_cp_world):
+            raise ValueError(
+                f"index cache split {self.index_cache_shards} ways under an "
+                f"indexer-CP group of {self.indexer_cp_world}"
+            )
         self.num_idx_heads = (
             self.indexer_cp_world if self.indexer_cp_group is not None else num_kv_heads
         )
@@ -1537,7 +1552,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_kv_block_size,
             q_out,
             index_q,
-            None if self.skip_index_topk else slot_mapping,
+            None if self.skip_index_topk else self._index_slot_mapping(slot_mapping),
             kv_cache_dtype=kv_cache_dtype,
             index_cache_dtype=fused_index_cache_dtype,
             k_scale=fused_k_scale,
@@ -1549,6 +1564,22 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         q = q_out.view(-1, self.num_heads, self.head_dim)
         self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
         return q, k, v, k_cache, v_cache, k_scale, v_scale
+
+    def _index_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
+        """Where each token's index key goes in this rank's index cache.
+
+        The KV slot ``p * 128 + t`` as it is with a whole cache. Sharded
+        (`index_cache_shards`), this rank keeps page ``p`` only when
+        ``p % P == rank``, at row ``p // P``: its tokens move to that row and
+        every other token, like a pad row, is -1 and not written.
+        """
+        if self.index_cache_shards == 1:
+            return slot_mapping
+        shards = self.index_cache_shards
+        page = torch.div(slot_mapping, SPARSE_BLOCK_SIZE, rounding_mode="floor")
+        local = slot_mapping + (page // shards - page) * SPARSE_BLOCK_SIZE
+        owned = (slot_mapping >= 0) & (page % shards == self.indexer_cp_rank)
+        return torch.where(owned, local, -1)
 
     def _stash_index_q(self, index_q, num_tokens, index_q_dtype, device) -> None:
         """Keep the rotated indexer query for dispatch_backend (same-forward,
@@ -1698,6 +1729,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             minimax_m3_sparse_attn_prefill_asm,
         )
 
+        if self.index_cache_shards > 1:
+            # Prefill scores this rank's head over every block, and this rank
+            # holds only its 1/P of the index keys: refuse rather than read
+            # another position's keys and select silently wrong blocks.
+            raise RuntimeError(
+                "MiniMax-M3 prefill on a rank holding 1/"
+                f"{self.index_cache_shards} of the index cache "
+                "(ATOM_M3_INDEXER_CP); run prefill where ATOM_M3_INDEXER_CP is unset"
+            )
         index_q = self._index_q
         sparse_metadata = self._sparse_metadata(fwd_ctx)
         prefill_md = sparse_metadata.prefill
@@ -1841,6 +1881,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         max_seq_len,
         max_query_len,
         index_scorer=None,
+        score_block_table=None,
     ):
         """Decode top-k with the context sharded across the indexer-CP group.
 
@@ -1873,10 +1914,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if self.index_cache_dtype in FP4_CACHE_DTYPES
             else indexer_context_scores
         )
+        # the index cache's rows; selection below emits the KV block table's
         scores = score(
             index_q,
             self.index_cache,
-            block_table,
+            block_table if score_block_table is None else score_block_table,
             seq_lens,
             max_seq_len,
             self.indexer_cp_rank,
@@ -1946,6 +1988,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.indexer_cp_group is not None
                 and decode_md.seq_lens.shape[0] >= self.indexer_cp_min_batch
             )
+            if self.index_cache_shards > 1 and decode_md.index_block_table is None:
+                raise RuntimeError(
+                    "MiniMax-M3 sharded index cache without its decode block table"
+                )
             if cp_arm:
                 topk_idx, sparse_bt, sparse_ctx = self._cp_index_topk_decode(
                     index_q,
@@ -1954,8 +2000,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     sparse_metadata.max_seq_len,
                     max_query_len,
                     self._index_scorer(sparse_metadata),
+                    # the persistent `block_table // shards` the builder filled
+                    # (`make_sparse_decode_metadata`); None on a whole cache
+                    score_block_table=decode_md.index_block_table,
                 )
             else:
+                if self.index_cache_shards > 1 and decode_md.seq_lens.shape[0]:
+                    raise RuntimeError(
+                        "MiniMax-M3 TP index decode on a sharded index cache"
+                    )
                 if self.indexer_cp_group is not None:
                     # a batch below `indexer_cp_min_batch` scores its own head on
                     # the TP path, the slice of the wide projection prefill takes

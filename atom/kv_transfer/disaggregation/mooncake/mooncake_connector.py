@@ -1214,6 +1214,7 @@ class MooncakeConnector(KVConnectorBase):
         self.kv_caches_base_addr: list[int] = []
         self._per_block_bytes_list: list[int] = []
         self._block_region_roles: list[str | None] = []
+        self._block_region_shards: list[tuple[int, int] | None] = []
         # Per PAGE region: its head runs, and its spec where the backend names
         # its units (MHA); `_unit_layout` is the three packed for a producer.
         self._block_head_major_runs: tuple[tuple[int, ...] | None, ...] = ()
@@ -1529,6 +1530,16 @@ class MooncakeConnector(KVConnectorBase):
         self.kv_caches_base_addr = [r.base_addr for r in tt.block_regions]
         self._per_block_bytes_list = [r.unit_bytes for r in tt.block_regions]
         self._block_region_roles = [r.semantic_role for r in tt.block_regions]
+        # `(shards, rank)` of a region this rank holds only part of
+        # (`KVTransferRegion.unit_shard`), None for a whole one.
+        self._block_region_shards = [r.unit_shard for r in tt.block_regions]
+        if any(self._block_region_shards) and (
+            self._slot_regions or tt.swa_block_regions
+        ):
+            raise NotImplementedError(
+                "sharded block regions travel only on the block-only path; "
+                "this backend also publishes slot / SWA regions"
+            )
         self._block_head_major_runs = tuple(page.head_major_runs for page in tt.pages)
         self._unit_layout = _pack_unit_layout(tt.pages)
         self._block_unit_specs = self._unit_layout and tuple(
@@ -1601,7 +1612,12 @@ class MooncakeConnector(KVConnectorBase):
             all_regions.append(self._landing.region())
         for r in all_regions:
             offset = 0
-            for chunk in self._rdma_chunk_sizes(r.total_bytes, r.unit_bytes):
+            # A sharded region's units sit in its first 1/shards (the rest of
+            # its span is other layers' rows, registered by their own region).
+            held_bytes = (
+                r.total_bytes // r.unit_shard[0] if r.unit_shard else r.total_bytes
+            )
+            for chunk in self._rdma_chunk_sizes(held_bytes, r.unit_bytes):
                 reg_ptrs.append(r.base_addr + offset)
                 reg_sizes.append(chunk)
                 offset += chunk
@@ -2097,6 +2113,15 @@ class MooncakeConnector(KVConnectorBase):
                     request_body["consumer_block_base_addrs_fp4"] = request_body.pop(
                         "consumer_block_base_addrs"
                     )
+            elif any(self._block_region_shards):
+                # A producer that predates sharded regions would write every
+                # block at `base + id * bpb`; publishing under a key only a
+                # current producer reads makes it fail the transfer instead.
+                request_body["consumer_base_addrs_sharded"] = self.kv_caches_base_addr
+                request_body["consumer_region_shards"] = [
+                    list(shard) if shard else None
+                    for shard in self._block_region_shards
+                ]
             else:
                 request_body["consumer_base_addrs"] = self.kv_caches_base_addr
 
@@ -3266,7 +3291,14 @@ class MooncakeConnector(KVConnectorBase):
         engine=None,
     ) -> bool:
         """Block-only RDMA transfer (MHA, MLA, and other block-indexed backends)."""
+        if "consumer_base_addrs" not in request_data:
+            # A consumer holding part of some regions (`consumer_region_shards`)
+            # publishes under its own key; see the consumer's request body.
+            request_data["consumer_base_addrs"] = request_data[
+                "consumer_base_addrs_sharded"
+            ]
         consumer_base_addrs = request_data["consumer_base_addrs"]
+        consumer_shards = request_data.get("consumer_region_shards")
         deadline = request_data.get("_deadline")
 
         batch = _RdmaBatch(
@@ -3285,6 +3317,18 @@ class MooncakeConnector(KVConnectorBase):
         num_regions = len(self.kv_caches_base_addr)
         plan = self._block_plan(request_data, len(consumer_base_addrs), req_id)
         cmap = plan.cmap
+        # Regions whose consumer holds only its shard of the blocks: written
+        # directly, block `b` only to rank `b % shards`, at page `b // shards`.
+        # They never ride staging or landing, which address `base + b * bpb`.
+        sharded_regions = {
+            region_idx: tuple(consumer_shards[cmap[region_idx]])
+            for region_idx in range(num_regions)
+            if consumer_shards and consumer_shards[cmap[region_idx]]
+        }
+        if sharded_regions and (
+            self.dcp_size > 1 or max(1, request_data.get("consumer_dcp_size", 1)) > 1
+        ):
+            raise RuntimeError("sharded consumer regions are not supported with DCP")
         # Under DCP the consumer rank owns only part of each block, so
         # whole-block descriptors no longer line up and the push becomes the
         # per-region relayout described at the top of this file. Token addressing
@@ -3345,9 +3389,29 @@ class MooncakeConnector(KVConnectorBase):
                 src_block_ids,
                 dst_block_ids,
                 cmap,
-                list(range(num_regions)),
+                [r for r in range(num_regions) if r not in sharded_regions],
             )
             if staging_plan.minimum_slot_bytes <= self._kv_staging.shape[1]:
+                if sharded_regions:
+                    # Direct RDMA reads the prefill's KV, so it waits for it.
+                    kv_cache_ready_event.synchronize()
+                    if (
+                        not self._write_sharded_regions(
+                            batch,
+                            sharded_regions,
+                            plan,
+                            consumer_base_addrs,
+                            cmap,
+                            src_block_ids,
+                            dst_block_ids,
+                        )
+                        or not batch.flush()
+                    ):
+                        logger.error(
+                            "[PRODUCER] sharded block transfer failed for req %s",
+                            req_id,
+                        )
+                        return False
                 return self._execute_staged_transfer(
                     request_data,
                     target,
@@ -3358,7 +3422,20 @@ class MooncakeConnector(KVConnectorBase):
                 )
         source_blocks = np.asarray(src_block_ids, dtype=np.int64)
         destination_blocks = np.asarray(dst_block_ids, dtype=np.int64)
+        if sharded_regions and not self._write_sharded_regions(
+            batch,
+            sharded_regions,
+            plan,
+            consumer_base_addrs,
+            cmap,
+            src_block_ids,
+            dst_block_ids,
+        ):
+            logger.error("[PRODUCER] sharded block transfer failed for req %s", req_id)
+            return False
         for region_idx in range(num_regions):
+            if region_idx in sharded_regions:
+                continue
             src_base = self.kv_caches_base_addr[region_idx]
             dst_base = consumer_base_addrs[cmap[region_idx]]
             bpb = self._per_block_bytes_list[region_idx]
@@ -3481,6 +3558,50 @@ class MooncakeConnector(KVConnectorBase):
             return None
         units = msgpack.loads(raw) if isinstance(raw, (bytes, bytearray)) else raw
         return [unit[5] for unit in units]
+
+    def _write_sharded_regions(
+        self,
+        batch: _RdmaBatch,
+        sharded_regions: dict[int, tuple[int, int]],
+        plan: _UnitPlan,
+        consumer_base_addrs: list[int],
+        cmap: list[int],
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+    ) -> bool:
+        """Queue the regions a consumer holds only its shard of.
+
+        Destination block `b` goes to this consumer only when `b % shards` is
+        its rank, at page `b // shards` (`KVTransferRegion.unit_shard`); every
+        other block belongs to another rank of the consumer, which receives it
+        in its own transfer. A head cut, if any, applies within the page.
+        """
+        src_ids = np.asarray(src_block_ids, dtype=np.int64)
+        dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
+        for region_idx, (shards, rank) in sharded_regions.items():
+            keep = dst_ids % shards == rank
+            src = src_ids[keep]
+            dst = dst_ids[keep] // shards
+            if not src.size:
+                continue
+            src_base = self.kv_caches_base_addr[region_idx]
+            dst_base = consumer_base_addrs[cmap[region_idx]]
+            bpb = self._per_block_bytes_list[region_idx]
+            if plan.cuts is not None:
+                dst_bpb, cuts = plan.cuts[region_idx]
+                srcs = src[:, None] * bpb + cuts[:, 0]
+                dsts = dst[:, None] * dst_bpb + cuts[:, 1]
+                lens = np.broadcast_to(cuts[:, 2], srcs.shape)
+            else:
+                srcs, dsts = src * bpb, dst * bpb
+                lens = np.full(src.size, bpb, dtype=np.int64)
+            if not batch.add(
+                (src_base + srcs).ravel(),
+                (dst_base + dsts).ravel(),
+                np.asarray(lens).ravel(),
+            ):
+                return False
+        return True
 
     def _make_staging_plan(
         self,

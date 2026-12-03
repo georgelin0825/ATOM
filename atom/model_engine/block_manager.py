@@ -301,6 +301,12 @@ class BlockManager:
             protected_ratio=envs.ATOM_PREFIX_CACHE_PROTECTED_RATIO,
             on_remap=self._note_index_change,
         )
+        # A sharded MiniMax-M3 index cache keeps block `p` on TP rank `p % P`,
+        # and indexer CP scores position `b` on rank `b % P`; the block for
+        # position `b` is therefore taken from the class `b % P` (`_fresh_block`).
+        from atom.distributed.indexer_cp import index_cache_shards
+
+        self.index_cache_shards = index_cache_shards(config)
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -641,8 +647,9 @@ class BlockManager:
             self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
 
-    def _fresh_block(self) -> int:
-        """Take a block for content this step is about to compute.
+    def _fresh_block(self, position: int) -> int:
+        """Take a block for content this step is about to compute, at block
+        `position` of its sequence's table.
 
         The raise is unreachable through `Scheduler` and the checkpoint cache
         cannot make it reachable: a READY unpinned checkpoint counts as
@@ -667,7 +674,11 @@ class BlockManager:
         """
         if not self._ensure_page_units(1):
             raise AssertionError("No PAGE unit available for a fresh KV block")
-        block_id = self.kv.pop()
+        if self.index_cache_shards > 1:
+            shards = self.index_cache_shards
+            block_id = self.kv.pop(position % shards, shards)
+        else:
+            block_id = self.kv.pop()
         self.kv.allocate(block_id)
         return block_id
 
@@ -710,7 +721,7 @@ class BlockManager:
             if self.kv.block(table[i]).hash == -1:
                 continue  # already-private fresh tail (or a prior disown)
             self.kv.free(table[i])
-            table[i] = self._fresh_block()
+            table[i] = self._fresh_block(i)
         return True
 
     def _checkpoint_has_room(
@@ -1942,7 +1953,7 @@ class BlockManager:
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+            seq.block_table.append(self._fresh_block(len(seq.block_table)))
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
@@ -3777,7 +3788,7 @@ class BlockManager:
             # Decode-generated blocks: token not finalized yet (depends on
             # sampling / speculative verification), so we cannot compute a
             # correct hash here.  Just allocate the block without hashing.
-            block_table.append(self._fresh_block())
+            block_table.append(self._fresh_block(len(block_table)))
 
     def draft_writes_allocated(self, seq: Sequence) -> bool:
         """Whether `seq`'s blocks reach the end of this forward's draft round.

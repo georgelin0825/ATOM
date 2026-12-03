@@ -63,10 +63,60 @@ def indexer_cp_min_batch() -> int:
     and the scorer-record builder each read it once at construction and must agree,
     which one function and one process-wide config guarantee.
     """
+    config = get_current_atom_config()
+    if index_cache_shards(config) > 1:
+        # The TP path scores a head over every block, and a rank holding 1/P
+        # of the index cache has only its own: every decode batch takes CP.
+        if envs.ATOM_M3_INDEXER_CP_MIN_BATCH not in (None, 1):
+            raise ValueError(
+                "ATOM_M3_INDEXER_CP_MIN_BATCH="
+                f"{envs.ATOM_M3_INDEXER_CP_MIN_BATCH} sends small decode batches "
+                "down the TP scorer, which reads the whole index cache this rank "
+                "no longer holds; leave it unset or 1"
+            )
+        return 1
     if envs.ATOM_M3_INDEXER_CP_MIN_BATCH is not None:
         return envs.ATOM_M3_INDEXER_CP_MIN_BATCH
-    index_dtype = get_current_atom_config().index_cache_dtype
+    index_dtype = config.index_cache_dtype
     return _FP4_MIN_BATCH if index_dtype in ("fp4", "nvfp4") else 1
+
+
+def index_cache_shards(config) -> int:
+    """How many ways the indexer key cache is split across the TP ranks.
+
+    Under indexer CP a decode scores block ``b`` (its position in the sequence)
+    on rank ``b % P`` only, so a rank never reads another rank's index keys and
+    keeps only its own: page ``p`` lives on rank ``p % P`` at row ``p // P``,
+    and ``BlockManager`` hands the block for position ``b`` a page with
+    ``p % P == b % P``. 1 (every rank holds the whole cache) without CP.
+
+    Takes the config rather than reading the current one: the scheduler, which
+    has to agree with the workers, asks before any current config is set.
+    """
+    if is_plugin_mode():
+        return 1
+    if not getattr(config.dcp_config, "indexer_dcp_only", False):
+        return 1
+    if config.kv_cache_block_size != 128:
+        raise ValueError(
+            "a sharded MiniMax-M3 index cache is one 128-token sparse block a "
+            f"KV block; got --block-size {config.kv_cache_block_size}"
+        )
+    kvt = getattr(config, "kv_transfer_config", None) or {}
+    if kvt and not (
+        kvt.get("kv_connector") == "mooncake" and kvt.get("kv_role") == "kv_consumer"
+    ):
+        # The Mooncake P/D consumer is the one connector that receives a
+        # sharded index cache (each rank its own pages, `KVTransferRegion.
+        # unit_shard`); a producer, an offload tier or another connector would
+        # address it by the whole cache's page.
+        raise NotImplementedError(
+            "ATOM_M3_INDEXER_CP shards the index cache across TP ranks, which "
+            "only a Mooncake P/D decode (kv_connector=mooncake, "
+            f"kv_role=kv_consumer) supports; got {kvt.get('kv_connector')!r} "
+            f"as {kvt.get('kv_role')!r}"
+        )
+    return config.tensor_parallel_size
 
 
 def get_indexer_cp_group():

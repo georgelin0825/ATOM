@@ -79,6 +79,9 @@ class MiniMaxM3SparseDecodeMetadata:
     block_table: torch.Tensor
     # Query tokens per request: 1 == plain decode, num_spec+1 == eagle3 verify.
     max_query_len: int = 1
+    # The block table the indexer-CP scorer reads a sharded index cache by
+    # (`index_cache_shards`): page `p` at row `p // shards`. None otherwise.
+    index_block_table: torch.Tensor | None = None
 
 
 @dataclass
@@ -168,8 +171,15 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    index_block_table_out: torch.Tensor | None = None,
+    index_cache_shards: int = 1,
 ) -> MiniMaxM3SparseMetadata:
-    """``index_scorer`` is the builder's MXFP4 index scorer record (None for any other
+    """``index_block_table_out`` is the builder's persistent buffer for a sharded index
+    cache (``index_cache_shards`` > 1): ``block_table // index_cache_shards`` is written
+    into it here, every step outside the graph, as ``n_valid_column_per_row`` is, so a
+    captured scorer reads the step's rows at the pointer it baked in.
+
+    ``index_scorer`` is the builder's MXFP4 index scorer record (None for any other
     index cache): the step's work map is built into its capacity buffer here, once, at
     its ``max_block``, and the metadata carries the record with that map; an empty batch
     builds none. ``seq_lens`` and ``block_table`` must be the requests whose rows the
@@ -179,6 +189,18 @@ def make_sparse_decode_metadata(
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
     )
+    if index_cache_shards > 1:
+        if index_block_table_out is None:
+            raise ValueError("a sharded index cache needs index_block_table_out")
+        rows, cols = block_table.shape
+        index_block_table = index_block_table_out[:rows, :cols]
+        torch.div(
+            block_table,
+            index_cache_shards,
+            rounding_mode="floor",
+            out=index_block_table,
+        )
+        decode.index_block_table = index_block_table
     batch = seq_lens.shape[0]
     step_scorer = None
     if index_scorer is not None and batch > 0:
